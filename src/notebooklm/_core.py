@@ -7,31 +7,49 @@ import random
 import threading
 import time
 import warnings
+import weakref
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Coroutine
 from contextlib import AbstractAsyncContextManager, nullcontext
-from dataclasses import dataclass
-from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn, cast
-from urllib.parse import urlencode
 
 import httpx
 
-from ._env import get_default_language
-from ._logging import reset_request_id, set_request_id
+from ._callbacks import maybe_await_callback
+from ._core_cache import (
+    MAX_CONVERSATION_CACHE_SIZE as _DEFAULT_CONVERSATION_CACHE_SIZE,
+)
+from ._core_cache import (
+    ConversationCache,
+)
+from ._core_cookie_persistence import CookiePersistence
+from ._core_polling import PendingPolls, PollRegistry
+from ._core_rpc import RpcExecutor
+from ._core_transport import (
+    MAX_RETRY_AFTER_SECONDS as MAX_RETRY_AFTER_SECONDS,
+)
+from ._core_transport import (
+    AuthedTransport,
+    _AuthSnapshot,
+    _BuildRequest,
+    _TransportAuthExpired,
+    _TransportRateLimited,
+    _TransportServerError,
+)
+from ._core_transport import (
+    _parse_retry_after as _parse_retry_after,
+)
+from ._logging import get_request_id, reset_request_id, set_request_id
 from .auth import (
     AuthTokens,
-    CookieSaveResult,
     CookieSnapshot,
     _rotate_cookies,
-    advance_cookie_snapshot_after_save,
     build_cookie_jar,
-    format_authuser_value,
     save_cookies_to_storage,
-    snapshot_cookie_jar,
 )
+from .types import ClientMetricsSnapshot, RpcTelemetryEvent
 
 if TYPE_CHECKING:
     from .types import ConnectionLimits
@@ -45,17 +63,21 @@ from .rpc import (
     RPCMethod,
     RPCTimeoutError,
     ServerError,
-    build_request_body,
     decode_response,
-    encode_rpc_request,
-    get_batchexecute_url,
-    resolve_rpc_id,
 )
 
 logger = logging.getLogger(__name__)
+_OBSERVABILITY_INIT_LOCK = threading.Lock()
 
-# Maximum number of conversations to cache (FIFO eviction)
-MAX_CONVERSATION_CACHE_SIZE = 100
+
+@dataclass(frozen=True)
+class _TransportOperationToken:
+    """Token for one accepted transport operation on a specific asyncio task."""
+
+    task: asyncio.Task[Any] | None
+
+
+MAX_CONVERSATION_CACHE_SIZE = _DEFAULT_CONVERSATION_CACHE_SIZE
 
 # Default HTTP timeouts in seconds
 DEFAULT_TIMEOUT = 30.0
@@ -84,36 +106,178 @@ DEFAULT_MAX_CONCURRENT_UPLOADS = 4
 DEFAULT_MAX_CONCURRENT_RPCS = 16
 
 # Auth error detection patterns (case-insensitive)
-# Upper bound on Retry-After wait. Caps both integer-seconds and HTTP-date forms
-# so a malicious or buggy server can't force a multi-hour pause.
-MAX_RETRY_AFTER_SECONDS = 300
+
+# -----------------------------------------------------------------------------
+# T8.E10 — Test-only synthetic-error transport (opt-in via env var)
+# -----------------------------------------------------------------------------
+#
+# When ``NOTEBOOKLM_VCR_RECORD_ERRORS`` is set to one of ``429`` / ``5xx`` /
+# ``expired_csrf``, the next outgoing batchexecute RPC gets a substituted
+# synthetic response that the client maps onto its own exception domain. This
+# plumbing exists so T8.E4 (and any future error-cassette PR) can record
+# cassettes whose response shapes match what the client's exception mapping
+# keys on — see ``tests/cassette_patterns.py:build_synthetic_error_response``.
+#
+# **Production behavior is unchanged when the env var is unset.** The transport
+# wrapper is only constructed when the env var resolves to a valid mode; the
+# default ``httpx.AsyncClient`` is built with no explicit transport otherwise.
+#
+# This is deliberately wired through the client's HTTP layer (not just the VCR
+# config) so the substitution sits BELOW VCR — VCR records the synthetic
+# response into the cassette as if it had come from the wire. Wiring it at the
+# VCR-config layer only would mean the substitution never ran in record mode,
+# leaving the plumbing inert (the Momus iter-1 rejection rationale).
+
+ERROR_INJECT_ENV_VAR = "NOTEBOOKLM_VCR_RECORD_ERRORS"
 
 
-def _parse_retry_after(value: str | None) -> int | None:
-    """Parse RFC 7231 Retry-After: integer-seconds OR HTTP-date.
+def _get_error_injection_mode() -> str | None:
+    """Return the synthetic-error mode from ``NOTEBOOKLM_VCR_RECORD_ERRORS``.
 
-    Returns seconds-until-retry as a non-negative int, clamped to
-    ``MAX_RETRY_AFTER_SECONDS``. Returns ``None`` for empty or unparseable input.
+    Returns ``None`` when the env var is unset, empty, or carries an
+    unrecognized value (we deliberately fail open rather than crash a
+    cassette-recording run on a typo — the unit tests catch the typo path,
+    and the VCR config validates the value separately).
+
+    The valid-mode set is hardcoded here (rather than imported from
+    ``tests.cassette_patterns``) so production import time never reaches into
+    the test tree. The same set is mirrored in
+    ``tests.cassette_patterns.VALID_ERROR_MODES`` and the
+    ``synthetic_error`` marker validator in ``tests/conftest.py``; the
+    duplication is intentional and bounded — adding a fourth mode requires
+    updating all three sites, which the unit tests in ``tests/unit/
+    test_vcr_config.py`` will surface immediately.
     """
-    if not value:
+    import os
+
+    raw = os.environ.get(ERROR_INJECT_ENV_VAR, "").strip()
+    if not raw:
         return None
-    value = value.strip()
-    # Integer-seconds form (most common)
-    try:
-        return min(MAX_RETRY_AFTER_SECONDS, max(0, int(value)))
-    except ValueError:
-        pass
-    # HTTP-date form (RFC 7231 §7.1.1.1)
-    try:
-        dt = parsedate_to_datetime(value)
-    except (TypeError, ValueError):
+    # Lowercase-normalize so callers can use ``"5XX"`` / ``"429"`` / etc.
+    normalized = raw.lower()
+    valid = {"429", "5xx", "expired_csrf"}
+    if normalized not in valid:
         return None
-    if dt is None:
-        return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    delta = (dt - datetime.now(timezone.utc)).total_seconds()
-    return min(MAX_RETRY_AFTER_SECONDS, max(0, int(delta)))
+    return normalized
+
+
+class _SyntheticErrorTransport(httpx.AsyncBaseTransport):
+    """Test-only httpx transport that substitutes synthetic error responses.
+
+    Wraps an inner ``httpx.AsyncBaseTransport`` and substitutes a synthetic
+    error response on outgoing batchexecute POSTs, built by
+    ``tests.cassette_patterns.build_synthetic_error_response``. Non-batchexecute
+    traffic (Scotty uploads, ``RotateCookies`` pokes, the homepage GET that
+    extracts CSRF) passes through unchanged because none of those endpoints
+    are in scope for error-shape cassettes.
+
+    Substitution scope is controlled by ``always``:
+
+    - ``always=True`` (the default for record-mode use): every batchexecute
+      POST is substituted. This matters because the client's auth-refresh
+      path re-issues the same RPC; we want the SAME error to fire on every
+      retry inside the recording window so the cassette captures the full
+      retry-and-fail sequence rather than substituting once and then letting
+      a real response slip through on the retry.
+    - ``always=False``: only the FIRST batchexecute POST is substituted; later
+      POSTs fall through to the inner transport. Useful for tests that want
+      to assert the client recovers after a single transient failure.
+
+    This class is OPT-IN — ``ClientCore`` only wraps the transport when
+    ``_get_error_injection_mode()`` returns a non-``None`` value, so removing
+    the env var restores byte-for-byte production behavior.
+    """
+
+    def __init__(
+        self,
+        mode: str,
+        inner: httpx.AsyncBaseTransport,
+        *,
+        always: bool = True,
+    ):
+        self._mode = mode
+        self._inner = inner
+        self._always = always
+        self._fired = False
+        # Resolved lazily on first use so this module doesn't import the test
+        # tree at module load time.
+        self._builder: Callable[[str], tuple[int, bytes, dict[str, str]]] | None = None
+
+    def _is_batchexecute(self, request: httpx.Request) -> bool:
+        # NotebookLM's batchexecute endpoint lives under
+        # ``notebooklm.google.com/_/LabsTailwindUi/data/batchexecute``. We
+        # match on the path suffix so any subdomain / region variant still
+        # triggers substitution.
+        return request.url.path.endswith("/batchexecute")
+
+    def _load_builder(
+        self,
+    ) -> Callable[[str], tuple[int, bytes, dict[str, str]]]:
+        if self._builder is not None:
+            return self._builder
+        # Import lazily and via importlib to avoid a hard dependency on the
+        # tests tree from production code. The env var that gates this whole
+        # path is itself test-only, so this import only ever runs in
+        # recording / unit-test contexts.
+        import importlib.util
+        from pathlib import Path
+
+        # Walk up from src/notebooklm/_core.py to the repo root, then dive
+        # into tests/cassette_patterns.py. This keeps the lookup robust to
+        # installed-package layouts (where ``tests/`` may not exist) — in
+        # that case we raise a clear error rather than silently no-oping.
+        repo_root = Path(__file__).resolve().parent.parent.parent
+        target = repo_root / "tests" / "cassette_patterns.py"
+        if not target.exists():
+            raise RuntimeError(
+                f"{ERROR_INJECT_ENV_VAR} is set but "
+                f"tests/cassette_patterns.py is not available at {target}. "
+                f"This plumbing is test-only — unset {ERROR_INJECT_ENV_VAR} "
+                f"to restore normal behavior."
+            )
+        spec = importlib.util.spec_from_file_location("_notebooklm_cassette_patterns", target)
+        # NOT ``assert`` — runtime invariant must survive ``python -O``. The
+        # check is defensive (spec_from_file_location on an existing .py file
+        # virtually always succeeds) but if it ever fails the user has clear
+        # remediation via the env var.
+        if spec is None or spec.loader is None:
+            raise RuntimeError(
+                f"Failed to load module spec for {target}. "
+                f"Unset {ERROR_INJECT_ENV_VAR} to restore normal behavior."
+            )
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        self._builder = cast(
+            Callable[[str], tuple[int, bytes, dict[str, str]]],
+            mod.build_synthetic_error_response,
+        )
+        return self._builder
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        # Substitute ONLY on POST batchexecute calls. Non-POST traffic on the
+        # same path (a hypothetical GET batchexecute probe, OPTIONS preflight,
+        # etc.) is out of scope for error-shape cassettes and must pass through
+        # unchanged — see CodeRabbit feedback on PR #638.
+        if (
+            request.method.upper() == "POST"
+            and self._is_batchexecute(request)
+            and (self._always or not self._fired)
+        ):
+            self._fired = True
+            status_code, body, headers = self._load_builder()(self._mode)
+            response = httpx.Response(
+                status_code=status_code,
+                headers=headers,
+                content=body,
+                request=request,
+            )
+            # ``httpx.Response`` constructed this way is already "read" — VCR
+            # can serialize it directly via its standard before_record hook.
+            return response
+        return await self._inner.handle_async_request(request)
+
+    async def aclose(self) -> None:
+        await self._inner.aclose()
 
 
 AUTH_ERROR_PATTERNS = (
@@ -123,108 +287,6 @@ AUTH_ERROR_PATTERNS = (
     "login",
     "re-authenticate",
 )
-
-
-@dataclass(frozen=True)
-class _AuthSnapshot:
-    """Point-in-time view of auth headers used to build a single request.
-
-    Captured once per HTTP attempt by ``_perform_authed_post`` and passed
-    into the caller-supplied ``build_request`` factory so the URL/body are
-    consistent for that attempt. On retry, a *new* snapshot is taken so
-    refreshed credentials are picked up before the rebuild.
-    """
-
-    csrf_token: str
-    session_id: str
-    authuser: int
-    account_email: str | None
-
-
-class _TransportAuthExpired(Exception):
-    """Raised by ``_perform_authed_post`` when the refresh callback itself
-    failed during an auth recovery attempt.
-
-    ``original`` is the transport-layer ``httpx.HTTPStatusError`` that
-    triggered the refresh attempt — :func:`is_auth_error` only flags
-    ``HTTPStatusError`` responses, so network-level ``RequestError``s never
-    reach this path. The refresh callback's error is attached via
-    ``__cause__``.
-
-    Callers map this onto their own error domain:
-
-    - ``rpc_call`` re-raises ``original`` so legacy callers that catch
-      :class:`httpx.HTTPStatusError` keep working byte-for-byte.
-    - ``query_post`` translates this into :class:`ChatError`.
-    """
-
-    def __init__(self, message: str, *, original: Exception):
-        super().__init__(message)
-        self.original = original
-
-
-class _TransportRateLimited(Exception):
-    """Raised by ``_perform_authed_post`` when the 429 retry budget is
-    exhausted (or no retries are configured).
-
-    ``retry_after`` carries the parsed (clamped) Retry-After value when the
-    server provided one; ``response`` is the final httpx response so callers
-    can read status / reason for their own error message.
-    """
-
-    def __init__(
-        self,
-        message: str,
-        *,
-        retry_after: int | None,
-        response: httpx.Response,
-        original: httpx.HTTPStatusError,
-    ):
-        super().__init__(message)
-        self.retry_after = retry_after
-        self.response = response
-        self.original = original
-
-
-class _TransportServerError(Exception):
-    """Raised by ``_perform_authed_post`` when the server-error retry budget
-    is exhausted.
-
-    Covers two retryable failure modes that share an exponential-backoff
-    schedule (synthesis C4 / T4):
-
-    - ``isinstance(original, httpx.HTTPStatusError)`` with a 5xx status —
-      the response is available via ``response`` / ``status_code``.
-    - ``isinstance(original, httpx.RequestError)`` — a network-layer failure
-      (timeout, connect error, ...). ``response`` and ``status_code`` are
-      ``None`` in this case.
-
-    Callers map this onto their own error domain:
-
-    - ``rpc_call`` translates this back into the historical :class:`ServerError`
-      / :class:`NetworkError` shapes the RPC API has always raised.
-    - ``query_post`` translates this into :class:`ChatError` /
-      :class:`NetworkError` to match the chat API contract.
-    """
-
-    def __init__(
-        self,
-        message: str,
-        *,
-        original: Exception,
-        response: httpx.Response | None = None,
-        status_code: int | None = None,
-    ):
-        super().__init__(message)
-        self.original = original
-        self.response = response
-        self.status_code = status_code
-
-
-# Build-request factory: receives a fresh ``_AuthSnapshot`` and returns the
-# triple (url, body, extra_headers) for one HTTP attempt. ``_perform_authed_post``
-# invokes this once per attempt so refreshed snapshots are picked up on retry.
-_BuildRequest = Callable[[_AuthSnapshot], tuple[str, str, dict[str, str]]]
 
 
 def _resolve_keepalive_interval(keepalive: float | None, min_interval: float) -> float | None:
@@ -283,6 +345,14 @@ def is_auth_error(error: Exception) -> bool:
     return False
 
 
+def _decode_response_late_bound(raw: str, rpc_id: str, *, allow_null: bool = False) -> Any:
+    return decode_response(raw, rpc_id, allow_null=allow_null)
+
+
+def _sleep_late_bound(seconds: float) -> Awaitable[Any]:
+    return asyncio.sleep(seconds)
+
+
 class ClientCore:
     """Core client infrastructure for HTTP and RPC operations.
 
@@ -311,6 +381,7 @@ class ClientCore:
         limits: "ConnectionLimits | None" = None,
         max_concurrent_uploads: int | None = DEFAULT_MAX_CONCURRENT_UPLOADS,
         max_concurrent_rpcs: int | None = DEFAULT_MAX_CONCURRENT_RPCS,
+        on_rpc_event: Callable[[RpcTelemetryEvent], object] | None = None,
     ):
         """Initialize the core client.
 
@@ -386,6 +457,10 @@ class ClientCore:
                 the ``NotebookLMClient`` boundary (so the constraint
                 applies whether ``limits`` is explicit or auto-defaulted
                 inside ``ClientCore``).
+            on_rpc_event: Optional callback invoked after each logical
+                ``rpc_call`` succeeds or fails. The callback receives a
+                backend-agnostic :class:`RpcTelemetryEvent`; exceptions raised
+                by the callback are logged and never mask the RPC result.
 
         Raises:
             ValueError: If ``keepalive`` or ``keepalive_min_interval`` is not a
@@ -466,6 +541,15 @@ class ClientCore:
         self._refresh_lock: asyncio.Lock | None = None
         self._refresh_task: asyncio.Task[AuthTokens] | None = None
         self._http_client: httpx.AsyncClient | None = None
+        self._on_rpc_event = on_rpc_event
+        self._metrics_lock = threading.Lock()
+        self._metrics = ClientMetricsSnapshot()
+        self._draining = False
+        self._in_flight_posts = 0
+        self._drain_condition: asyncio.Condition | None = None
+        self._operation_depths: weakref.WeakKeyDictionary[asyncio.Task[Any], int] = (
+            weakref.WeakKeyDictionary()
+        )
         # Request ID counter for chat API (must be unique per request).
         # Access via the ``next_reqid()`` async method, which guards mutation
         # under ``_reqid_lock``. Direct mutation through the ``_reqid_counter``
@@ -501,8 +585,7 @@ class ClientCore:
         # produces hangs and ``RuntimeError`` deep in httpx instead of an
         # actionable message at the call site.
         self._bound_loop: asyncio.AbstractEventLoop | None = None
-        # OrderedDict for FIFO eviction when cache exceeds MAX_CONVERSATION_CACHE_SIZE
-        self._conversation_cache: OrderedDict[str, list[dict[str, Any]]] = OrderedDict()
+        self._conversation_cache_manager = ConversationCache()
         # Keepalive background task configuration
         self._keepalive_interval: float | None = _resolve_keepalive_interval(
             keepalive, keepalive_min_interval
@@ -513,43 +596,31 @@ class ClientCore:
             keepalive_storage_path if keepalive_storage_path is not None else auth.storage_path
         )
         self._keepalive_task: asyncio.Task[None] | None = None
-        # Serializes keepalive's worker-thread save with close()'s on-close save
-        # so that newer state always wins. Without this, an in-flight keepalive
-        # save kicked off before close() can finish *after* close()'s own save
-        # and clobber it (an older snapshot overwriting the freshest state).
-        #
-        # Contract (audit §17 / T7.G5):
-        # ``_save_lock`` is acquired ONLY inside ``_save()`` (run on a worker
-        # thread via ``asyncio.to_thread``); never held by an async context to
-        # prevent priority inversion against the event loop. A blocking
-        # ``threading.Lock`` held on the loop thread would stall every other
-        # coroutine — including the keepalive heartbeat and the cancellation
-        # path — while a sibling worker thread does file I/O. Keep all
-        # acquisitions inside the worker closure passed to ``asyncio.to_thread``.
-        # See ``tests/unit/test_save_lock_contract.py`` for the regression guard.
-        self._save_lock = threading.Lock()
-        # Open-time cookie snapshot — the input to the dirty-flag/delta merge
-        # in save_cookies_to_storage. Captured in ``open()`` and forwarded
-        # through every ``save_cookies`` call so a stale in-memory jar can't
-        # clobber sibling-process writes (docs/auth-keepalive.md §3.4.1).
-        # Per-instance, never module-global.
-        self._loaded_cookie_snapshot: CookieSnapshot | None = None
-        # Leader/follower polling-dedupe registry for
-        # ``ArtifactsAPI.wait_for_completion`` (audit §21 / T7.E2).
-        # Keyed by ``(notebook_id, task_id)``. Each entry is a
-        # ``(future, task)`` pair: the first caller for a key is the
-        # *leader* and spawns the ``task`` (a shielded ``_poll_loop`` task);
-        # subsequent callers (*followers*) attach to ``future`` via
-        # ``asyncio.shield(future)`` so their per-caller cancellations
-        # don't propagate to the underlying poll. The task reference is
-        # kept alongside the future so the running poll task can't be
-        # GC'd if the leader is cancelled with no followers attached
-        # (Python's task-GC contract is permissive). Per-instance —
-        # never module-global, so a fresh ``ClientCore`` cannot inherit
-        # a dangling entry from a prior instance.
-        self._pending_polls: dict[
-            tuple[str, str], tuple[asyncio.Future[Any], asyncio.Task[Any]]
-        ] = {}
+        # Owns the in-process save lock and open-time cookie baseline while
+        # compatibility properties below keep the legacy private attribute
+        # names observable for current tests and first-party callers.
+        self.cookie_persistence = CookiePersistence(self.auth, self._keepalive_storage_path)
+        self.poll_registry: PollRegistry = PollRegistry()
+        self._authed_transport: AuthedTransport | None = None
+        self._rpc_executor: RpcExecutor | None = None
+
+    @property
+    def _save_lock(self) -> threading.Lock:
+        """Compatibility bridge to ``CookiePersistence``'s in-process save lock."""
+        return self.cookie_persistence.save_lock
+
+    @_save_lock.setter
+    def _save_lock(self, value: threading.Lock) -> None:
+        self.cookie_persistence.save_lock = value
+
+    @property
+    def _loaded_cookie_snapshot(self) -> CookieSnapshot | None:
+        """Compatibility bridge to the cookie save baseline."""
+        return self.cookie_persistence.loaded_cookie_snapshot
+
+    @_loaded_cookie_snapshot.setter
+    def _loaded_cookie_snapshot(self, value: CookieSnapshot | None) -> None:
+        self.cookie_persistence.loaded_cookie_snapshot = value
 
     # ------------------------------------------------------------------
     # Request-id counter (chat API requires a monotonic ``_reqid`` URL param).
@@ -583,6 +654,20 @@ class ClientCore:
         )
         self._reqid_counter_value = value
 
+    @property
+    def _pending_polls(self) -> PendingPolls:
+        """Deprecated compatibility view of ``poll_registry.pending``.
+
+        ``ArtifactsAPI.wait_for_completion`` still uses this bridge until the
+        later feature-migration slices move polling behind a public core
+        capability, so access intentionally does not warn yet.
+        """
+        return self.poll_registry.pending
+
+    @_pending_polls.setter
+    def _pending_polls(self, value: PendingPolls) -> None:
+        self.poll_registry.pending = value
+
     async def next_reqid(self, step: int = 100000) -> int:
         """Atomically increment the request-id counter and return the new value.
 
@@ -613,9 +698,183 @@ class ClientCore:
             # Lazy init — safe to construct here because we're already in an
             # async context (caller is awaiting us).
             self._reqid_lock = asyncio.Lock()
-        async with self._reqid_lock:
+        wait_start = time.perf_counter()
+        await self._reqid_lock.acquire()
+        self._record_lock_wait(time.perf_counter() - wait_start)
+        try:
             self._reqid_counter_value += step
             return self._reqid_counter_value
+        finally:
+            self._reqid_lock.release()
+
+    def metrics_snapshot(self) -> ClientMetricsSnapshot:
+        """Return cumulative observability counters for this client instance."""
+        self._ensure_observability_state()
+        with self._metrics_lock:
+            return replace(self._metrics)
+
+    def _ensure_observability_state(self) -> None:
+        """Backfill observability fields for tests that construct via ``__new__``."""
+        if (
+            hasattr(self, "_on_rpc_event")
+            and hasattr(self, "_metrics_lock")
+            and hasattr(self, "_metrics")
+            and hasattr(self, "_draining")
+            and hasattr(self, "_in_flight_posts")
+            and hasattr(self, "_drain_condition")
+            and hasattr(self, "_operation_depths")
+        ):
+            return
+        with _OBSERVABILITY_INIT_LOCK:
+            if not hasattr(self, "_on_rpc_event"):
+                self._on_rpc_event = None
+            if not hasattr(self, "_metrics_lock"):
+                self._metrics_lock = threading.Lock()
+            if not hasattr(self, "_metrics"):
+                self._metrics = ClientMetricsSnapshot()
+            if not hasattr(self, "_draining"):
+                self._draining = False
+            if not hasattr(self, "_in_flight_posts"):
+                self._in_flight_posts = 0
+            if not hasattr(self, "_drain_condition"):
+                self._drain_condition = None
+            if not hasattr(self, "_operation_depths"):
+                self._operation_depths = weakref.WeakKeyDictionary()
+
+    def _increment_metrics(self, **increments: int | float) -> None:
+        """Increment numeric metrics fields under the metrics lock."""
+        self._ensure_observability_state()
+        with self._metrics_lock:
+            values = {
+                field_name: getattr(self._metrics, field_name) + increment
+                for field_name, increment in increments.items()
+            }
+            self._metrics = replace(self._metrics, **values)
+
+    def _record_rpc_queue_wait(self, wait_seconds: float) -> None:
+        self._ensure_observability_state()
+        with self._metrics_lock:
+            self._metrics = replace(
+                self._metrics,
+                rpc_queue_wait_seconds_total=(
+                    self._metrics.rpc_queue_wait_seconds_total + wait_seconds
+                ),
+                rpc_queue_wait_seconds_max=max(
+                    self._metrics.rpc_queue_wait_seconds_max,
+                    wait_seconds,
+                ),
+            )
+
+    def record_upload_queue_wait(self, wait_seconds: float) -> None:
+        """Record time spent waiting for the upload semaphore."""
+        self._ensure_observability_state()
+        with self._metrics_lock:
+            self._metrics = replace(
+                self._metrics,
+                upload_queue_wait_seconds_total=(
+                    self._metrics.upload_queue_wait_seconds_total + wait_seconds
+                ),
+                upload_queue_wait_seconds_max=max(
+                    self._metrics.upload_queue_wait_seconds_max,
+                    wait_seconds,
+                ),
+            )
+
+    def _record_lock_wait(self, wait_seconds: float) -> None:
+        self._ensure_observability_state()
+        with self._metrics_lock:
+            self._metrics = replace(
+                self._metrics,
+                lock_wait_seconds_total=self._metrics.lock_wait_seconds_total + wait_seconds,
+                lock_wait_seconds_max=max(self._metrics.lock_wait_seconds_max, wait_seconds),
+            )
+
+    async def _emit_rpc_event(self, event: RpcTelemetryEvent) -> None:
+        """Invoke the optional telemetry callback without affecting RPC behavior."""
+        self._ensure_observability_state()
+        if self._on_rpc_event is None:
+            return
+        try:
+            await maybe_await_callback(self._on_rpc_event, event)
+        except Exception as exc:  # noqa: BLE001 - observability must not alter behavior
+            logger.warning("RPC telemetry callback failed: %s", exc)
+
+    def _get_drain_condition(self) -> asyncio.Condition:
+        self._ensure_observability_state()
+        if self._drain_condition is None:
+            self._drain_condition = asyncio.Condition()
+        return self._drain_condition
+
+    def _current_operation_depth(self, task: asyncio.Task[Any] | None) -> int:
+        if task is None:
+            return 0
+        return self._operation_depths.get(task, 0)
+
+    async def _begin_transport_post(self, log_label: str) -> _TransportOperationToken:
+        """Reject new top-level transport work once graceful drain has started."""
+        condition = self._get_drain_condition()
+        task = asyncio.current_task()
+        depth = self._current_operation_depth(task)
+        async with condition:
+            if self._draining and depth == 0:
+                raise RuntimeError(
+                    "NotebookLMClient is draining; new client operations are not accepted "
+                    f"({log_label})."
+                )
+            if task is not None:
+                self._operation_depths[task] = depth + 1
+            self._in_flight_posts += 1
+        return _TransportOperationToken(task=task)
+
+    async def _begin_transport_task(
+        self,
+        task: asyncio.Task[Any],
+        log_label: str,
+    ) -> _TransportOperationToken:
+        """Admit an internally-spawned task as part of the current operation."""
+        condition = self._get_drain_condition()
+        current_depth = self._current_operation_depth(asyncio.current_task())
+        async with condition:
+            if self._draining and current_depth == 0:
+                raise RuntimeError(
+                    "NotebookLMClient is draining; new client operations are not accepted "
+                    f"({log_label})."
+                )
+            self._operation_depths[task] = self._operation_depths.get(task, 0) + 1
+            self._in_flight_posts += 1
+        return _TransportOperationToken(task=task)
+
+    async def _finish_transport_post(self, token: _TransportOperationToken) -> None:
+        condition = self._get_drain_condition()
+        async with condition:
+            if token.task is not None:
+                depth = self._operation_depths.get(token.task, 0)
+                if depth <= 1:
+                    self._operation_depths.pop(token.task, None)
+                else:
+                    self._operation_depths[token.task] = depth - 1
+            self._in_flight_posts -= 1
+            if self._in_flight_posts == 0:
+                condition.notify_all()
+
+    async def drain(self, timeout: float | None = None) -> None:
+        """Stop accepting new client operations and wait for in-flight ones to finish.
+
+        If ``timeout`` expires, ``TimeoutError`` is raised and the client
+        remains in draining mode so shutdown callers do not accidentally admit
+        new work after a missed deadline.
+        """
+        if timeout is not None and timeout < 0:
+            raise ValueError(f"timeout must be >= 0 or None, got {timeout!r}")
+        condition = self._get_drain_condition()
+        async with condition:
+            self._draining = True
+            if self._in_flight_posts == 0:
+                return
+            await asyncio.wait_for(
+                condition.wait_for(lambda: self._in_flight_posts == 0),
+                timeout=timeout,
+            )
 
     def get_upload_semaphore(self) -> asyncio.Semaphore:
         """Return the per-instance upload semaphore, creating it on first use.
@@ -674,6 +933,47 @@ class ClientCore:
             self._rpc_semaphore = asyncio.Semaphore(self._max_concurrent_rpcs)
         return self._rpc_semaphore
 
+    def _get_authed_transport(self) -> AuthedTransport:
+        """Return the authenticated transport collaborator, lazily initialized.
+
+        The adapters intentionally resolve through this module at call time so
+        existing tests and private callers that monkeypatch
+        ``notebooklm._core.is_auth_error``, ``notebooklm._core.asyncio.sleep``,
+        or ``notebooklm._core.random.uniform`` still affect live transport
+        behavior after the collaborator has been constructed.
+        """
+        transport = getattr(self, "_authed_transport", None)
+        if transport is None:
+            transport = AuthedTransport(
+                self,
+                is_auth_error=lambda exc: is_auth_error(exc),
+                sleep=lambda seconds: asyncio.sleep(seconds),
+                uniform=lambda low, high: random.uniform(low, high),  # noqa: S311 # nosec B311
+                logger=logger,
+            )
+            self._authed_transport = transport
+        return transport
+
+    def _get_rpc_executor(self) -> RpcExecutor:
+        """Return the RPC execution collaborator, lazily initialized.
+
+        The adapters resolve through this module at call time so existing
+        monkeypatches of ``notebooklm._core.decode_response``,
+        ``notebooklm._core.is_auth_error``, and
+        ``notebooklm._core.asyncio.sleep`` keep affecting live RPC behavior
+        after the collaborator has been constructed.
+        """
+        executor = getattr(self, "_rpc_executor", None)
+        if executor is None:
+            executor = RpcExecutor(
+                self,
+                decode_response_late_bound=_decode_response_late_bound,
+                is_auth_error=lambda exc: is_auth_error(exc),
+                sleep=_sleep_late_bound,
+            )
+            self._rpc_executor = executor
+        return executor
+
     async def open(self) -> None:
         """Open the HTTP client connection.
 
@@ -693,6 +993,7 @@ class ClientCore:
             # built so the binding is consistent with the loop that owns
             # every primitive constructed below (T7.G2 / audit §14).
             self._bound_loop = asyncio.get_running_loop()
+            self._draining = False
             # Use granular timeouts: shorter connect timeout helps detect network issues
             # faster, while longer read/write timeouts accommodate slow responses
             timeout = httpx.Timeout(
@@ -707,6 +1008,27 @@ class ClientCore:
                 cookies=self.auth.cookies,
                 storage_path=self.auth.storage_path,
             )
+            # T8.E10 — opt-in synthetic-error transport wrapper. When the env
+            # var is unset (the default) this is a no-op and the AsyncClient
+            # is constructed exactly as before. See ``_SyntheticErrorTransport``
+            # docstring at module top.
+            error_mode = _get_error_injection_mode()
+            synthetic_transport: httpx.AsyncBaseTransport | None = None
+            if error_mode is not None:
+                # When we supply a custom ``transport=`` to ``AsyncClient``,
+                # httpx no longer constructs its own internal transport from
+                # the ``limits=`` kwarg below — those limits are consumed by
+                # the inner transport here instead, so connection-pool sizing
+                # remains identical to the no-injection path.
+                inner_transport = httpx.AsyncHTTPTransport(
+                    limits=self._limits.to_httpx_limits(),
+                )
+                synthetic_transport = _SyntheticErrorTransport(error_mode, inner_transport)
+                logger.info(
+                    "T8.E10 synthetic-error injection enabled (mode=%s) — "
+                    "production paths will see substituted responses",
+                    error_mode,
+                )
             self._http_client = httpx.AsyncClient(
                 headers={
                     "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
@@ -714,7 +1036,14 @@ class ClientCore:
                 cookies=cookies,
                 timeout=timeout,
                 follow_redirects=True,
+                # ``limits=`` is honored when ``transport=None`` (default) —
+                # httpx builds its own default transport with these limits.
+                # When ``transport=synthetic_transport`` (T8.E10 record mode)
+                # this kwarg is ignored by httpx and the inner_transport above
+                # carries the limits instead. The redundant pass is harmless
+                # and avoids a branch on the AsyncClient construction site.
                 limits=self._limits.to_httpx_limits(),
+                transport=synthetic_transport,
             )
 
             # Capture the open-time snapshot AFTER the AsyncClient is built
@@ -722,12 +1051,7 @@ class ClientCore:
             # could possibly fire. When AuthTokens carries a snapshot from a
             # failed pre-client save, keep it so the unpersisted delta can be
             # retried instead of treating the already-mutated jar as clean.
-            self._loaded_cookie_snapshot = (
-                dict(self.auth.cookie_snapshot)
-                if self.auth.cookie_snapshot is not None
-                else snapshot_cookie_jar(self._http_client.cookies)
-            )
-            self.auth.cookie_snapshot = self._loaded_cookie_snapshot
+            self.cookie_persistence.capture_open_snapshot(self._http_client.cookies)
 
             # Spawn the keepalive task once the client is ready
             if self._keepalive_interval is not None:
@@ -736,87 +1060,20 @@ class ClientCore:
                 )
 
     async def save_cookies(self, jar: httpx.Cookies, path: Path | None = None) -> None:
-        """Persist a cookie jar through the shared save lock.
+        """Persist a cookie jar through the shared cookie-persistence collaborator.
 
-        Single chokepoint used by ``close()``, the keepalive loop, and
-        ``NotebookLMClient.refresh_auth``. Routes every save through:
-
-        1. **Snapshot the jar** on the event-loop thread so the worker isn't
-           iterating a live ``AsyncClient.cookies`` that may be mutating
-           (RPC redirects, the next poke iteration).
-        2. **Hold ``self._save_lock``** (a ``threading.Lock``) for the duration
-           of the off-loaded write. Multiple writers in the same process
-           serialize through this lock so the newer caller always wins.
-        3. **Off-load** the actual save to a worker thread via
-           ``asyncio.to_thread`` so disk I/O never stalls the event loop.
-        4. **Refresh the baseline snapshot** on success so that a subsequent
-           save in this client computes deltas against what we just
-           persisted — not against the open-time snapshot. Without this
-           step the same delta would re-apply on every save, silently
-           clobbering any sibling-process write that landed between two of
-           our own saves (the keepalive + close common case).
-
-        Cross-process serialization is handled at a different layer — the
-        OS-level file lock inside :func:`save_cookies_to_storage` itself.
-
-        Args:
-            jar: The cookie jar to persist. A copy is taken on the loop thread
-                before the worker reads it.
-            path: Storage path. Falls back to ``self._keepalive_storage_path``,
-                which itself falls back to ``self.auth.storage_path``. If both
-                are ``None``, the call is a no-op.
+        This remains the single chokepoint used by ``close()``, the keepalive
+        loop, and ``NotebookLMClient.refresh_auth``. The storage writer and
+        thread offload callable are resolved from this module at call time so
+        existing ``notebooklm._core`` monkeypatch paths continue to affect the
+        live save path.
         """
-        effective_path = path if path is not None else self._keepalive_storage_path
-        if effective_path is None:
-            return
-        save_path: Path = effective_path
-
-        jar_copy = httpx.Cookies(jar)
-        # Computed on the loop thread off ``jar_copy`` so the worker can refresh
-        # the baseline without re-snapshotting a jar that may have mutated in
-        # the meantime (next keepalive poke, in-flight RPC redirect).
-        post_save_snapshot = snapshot_cookie_jar(jar_copy)
-
-        def _save(
-            s: httpx.Cookies = jar_copy,
-            p: Path = save_path,
-            lock: threading.Lock = self._save_lock,
-            post: CookieSnapshot = post_save_snapshot,
-            client: ClientCore = self,
-        ) -> None:
-            """Worker-thread save: hold the in-process lock around the disk write."""
-            with lock:
-                # Read the baseline INSIDE the lock so a prior save that
-                # completed while we were queued advances ours too. Capturing
-                # this on the loop thread would let a concurrent save observe
-                # a stale baseline, compute deltas against pre-prior-save
-                # state, hit CAS rejection on every key, and silently lose
-                # the local rotation.
-                snap = client._loaded_cookie_snapshot
-                # Advance successful keys while preserving CAS-rejected ones.
-                # A silent I/O error leaves the baseline untouched; an
-                # exception does too. See class-level
-                # ``_loaded_cookie_snapshot``.
-                result = save_cookies_to_storage(
-                    s,
-                    p,
-                    original_snapshot=snap,
-                    return_result=True,
-                )
-                if isinstance(result, CookieSaveResult):
-                    if result.ok:
-                        client._loaded_cookie_snapshot = post
-                    elif result.cas_rejected_keys:
-                        client._loaded_cookie_snapshot = advance_cookie_snapshot_after_save(
-                            snap, post, result.cas_rejected_keys
-                        )
-                    if client._loaded_cookie_snapshot is not None:
-                        client.auth.cookie_snapshot = client._loaded_cookie_snapshot
-                elif result:
-                    client._loaded_cookie_snapshot = post
-                    client.auth.cookie_snapshot = post
-
-        await asyncio.to_thread(_save)
+        await self.cookie_persistence.save(
+            jar,
+            path,
+            save_cookies_to_storage=save_cookies_to_storage,
+            to_thread=asyncio.to_thread,
+        )
 
     async def close(self) -> None:
         """Close the HTTP client connection.
@@ -1003,13 +1260,27 @@ class ClientCore:
         each other; the no-await rule keeps the cookie axis aligned with
         them.
         """
+        wait_start = time.perf_counter()
         async with self._get_auth_snapshot_lock():
+            self._record_lock_wait(time.perf_counter() - wait_start)
             return _AuthSnapshot(
                 csrf_token=self.auth.csrf_token,
                 session_id=self.auth.session_id,
                 authuser=self.auth.authuser,
                 account_email=self.auth.account_email,
             )
+
+    async def update_auth_tokens(self, csrf: str, session_id: str) -> None:
+        """Atomically update auth token scalars under the snapshot lock."""
+        lock = self._get_auth_snapshot_lock()
+        wait_start = time.perf_counter()
+        await lock.acquire()
+        self._record_lock_wait(time.perf_counter() - wait_start)
+        try:
+            self.auth.csrf_token = csrf
+            self.auth.session_id = session_id
+        finally:
+            lock.release()
 
     def _build_url(
         self,
@@ -1018,48 +1289,13 @@ class ClientCore:
         source_path: str = "/",
         rpc_id_override: str | None = None,
     ) -> str:
-        """Build the batchexecute URL for an RPC call.
-
-        Args:
-            rpc_method: The RPC method to call.
-            snapshot: Frozen ``_AuthSnapshot`` captured by :meth:`_snapshot`
-                under ``_auth_snapshot_lock``. The URL is built entirely
-                from snapshot fields (``session_id``, ``authuser``,
-                ``account_email``) so the URL and body for one attempt
-                stay coherent across a concurrent refresh. Audit §12 /
-                T7.F2: pre-fix this method read ``self.auth`` LIVE on
-                each call, which let a refresh's write to
-                ``self.auth.session_id`` slip between ``_snapshot()`` and
-                ``_build_url()`` — producing a URL stamped with the new
-                generation while the body still carried the old CSRF.
-            source_path: The source path parameter (usually notebook path).
-            rpc_id_override: Optional resolved RPC id string used in the
-                ``rpcids=`` query param. When provided, the SAME string must
-                also be passed to :func:`encode_rpc_request` so the URL and
-                body stay in sync. See ``resolve_rpc_id`` for the
-                ``NOTEBOOKLM_RPC_OVERRIDES`` plumbing.
-
-        Returns:
-            Full URL with query parameters.
-        """
-        rpc_id = rpc_id_override if rpc_id_override is not None else rpc_method.value
-        params: dict[str, str] = {
-            "rpcids": rpc_id,
-            "source-path": source_path,
-            "f.sid": snapshot.session_id,
-            "hl": get_default_language(),
-            "rt": "c",
-        }
-        # Multi-account: route batchexecute to the same Google account the
-        # auth tokens were minted for. Email is preferred when known because
-        # Google's integer account indices can change as browser accounts are
-        # added or removed.
-        if snapshot.account_email or snapshot.authuser:
-            params["authuser"] = format_authuser_value(
-                snapshot.authuser,
-                snapshot.account_email,
-            )
-        return f"{get_batchexecute_url()}?{urlencode(params)}"
+        """Compatibility wrapper around :class:`RpcExecutor` URL building."""
+        return self._get_rpc_executor().build_url(
+            rpc_method,
+            snapshot,
+            source_path,
+            rpc_id_override=rpc_id_override,
+        )
 
     async def _perform_authed_post(
         self,
@@ -1068,289 +1304,12 @@ class ClientCore:
         log_label: str,
         disable_internal_retries: bool = False,
     ) -> httpx.Response:
-        """Run an authed POST through the shared retry/refresh pipeline.
-
-        The pipeline is the transport-level core that both ``rpc_call`` and
-        ``query_post`` share. Per-attempt behavior:
-
-        1. Take a fresh ``_AuthSnapshot`` via :meth:`_snapshot`.
-        2. Invoke ``build_request(snapshot)`` to assemble ``(url, body,
-           extra_headers)``. The factory is called *once per attempt* so that
-           retries pick up refreshed credentials instead of replaying a stale
-           pre-refresh URL/body — see synthesis §6 Tier-2 item 4.
-        3. POST via the underlying ``httpx.AsyncClient`` and call
-           ``raise_for_status()``.
-
-        Error-boundary contract (callers must wrap into their own typed
-        exceptions):
-
-        - **Auth refresh path** — when a refresh callback is configured and
-          the failure looks like an auth error (HTTP 400/401/403, see
-          :func:`is_auth_error`), the helper awaits a shared refresh task and
-          retries once with a fresh snapshot. If the refresh callback itself
-          raises, the original transport exception is wrapped in
-          :class:`_TransportAuthExpired` (refresh error chained via
-          ``__cause__``) so callers can re-raise the original unchanged
-          (``rpc_call``) or translate to their own typed error
-          (``query_post``). If the post-refresh retry's POST fails for a
-          non-auth reason, that exception propagates as-is.
-        - **Rate-limit path** — on HTTP 429, sleeps and retries until
-          ``rate_limit_max_retries`` is reached; after that, raises
-          :class:`_TransportRateLimited` with the final response and
-          parsed retry-after value. Sleep budget: ``Retry-After`` when
-          parseable, otherwise ``min(2 ** attempt, 30)`` seconds with
-          ±20% jitter (T7.H2 / audit §11). With
-          ``rate_limit_max_retries == 0``, raises immediately.
-        - **Server-error path** — on HTTP 5xx, or any ``httpx.RequestError``
-          (network-layer failures: timeouts, connect errors), sleeps with
-          exponential backoff ``min(2 ** attempt, 30)`` seconds and retries
-          until ``server_error_max_retries`` is reached; after that, raises
-          :class:`_TransportServerError`. ``server_error_max_retries == 0``
-          short-circuits to an immediate raise. This path does NOT honor
-          ``Retry-After`` because 5xx rarely carries it.
-        - All other errors propagate as :class:`httpx.HTTPStatusError` /
-          :class:`httpx.RequestError` unchanged.
-
-        Caller responsibilities:
-
-        - Manage the ``set_request_id`` context (so retries within a single
-          logical call share one ``[req=<id>]`` tag).
-        - Decode the response (this helper does no parsing).
-        - Wrap transport exceptions into the caller's error domain:
-          ``rpc_call`` maps into :class:`RPCError`-family exceptions;
-          ``query_post`` maps into :class:`ChatError` / :class:`NetworkError`.
-
-        Args:
-            build_request: Factory invoked once per attempt with a fresh
-                ``_AuthSnapshot``. Must return ``(url, body, extra_headers)``.
-                ``extra_headers`` is merged onto the httpx client's defaults
-                for this attempt only.
-            log_label: Caller-friendly label embedded in log lines (e.g. an
-                RPC method name or ``"chat.ask"``).
-
-        Returns:
-            The raw ``httpx.Response`` from the successful attempt. The
-            caller owns decoding.
-        """
-        assert self._http_client is not None
-        client = self._http_client
-
-        # Event-loop affinity guard (audit §14 / T7.G2). Cheap ``is``
-        # comparison — no per-call list traversal, no extra await. Fails
-        # fast with an actionable message instead of a deep httpx /
-        # asyncio.Lock error when the same client is reused across loops.
-        # Placed BEFORE ``_get_rpc_semaphore()`` so a cross-loop misuse
-        # never even reserves a semaphore slot.
-        if self._bound_loop is not None and asyncio.get_running_loop() is not self._bound_loop:
-            raise RuntimeError(
-                "NotebookLMClient is bound to a different event loop. "
-                "Each client is per-loop; create a new client in the target loop."
-            )
-
-        refreshed_this_call = False
-        rate_limit_retries = 0
-        server_error_retries = 0
-        start = time.perf_counter()
-
-        # ---------------------------------------------------------------
-        # Semaphore placement contract (T7.H1 / audit §8) — DO NOT MOVE.
-        #
-        # The ``max_concurrent_rpcs`` semaphore is acquired HERE — at
-        # ``_perform_authed_post``'s body — and ONLY here. This placement
-        # is load-bearing for two independent reasons:
-        #
-        #   1. ``rpc_call`` (and its inner ``_rpc_call_impl``) implements
-        #      a decode-time refresh-and-retry that *recursively* re-enters
-        #      ``rpc_call(..., _is_retry=True)`` (see ``_core.py`` around
-        #      the ``return await self.rpc_call(...)`` site at the tail of
-        #      ``_handle_decode_auth_error``). If the semaphore were
-        #      acquired at ``rpc_call`` instead, the outer call would hold
-        #      one permit while awaiting the inner recursive call to
-        #      release one — guaranteed deadlock at ``max_concurrent_rpcs=1``
-        #      and permit-fragmentation risk at any cap.
-        #
-        #   2. ``NotebookLMClient.refresh_auth`` issues a *raw*
-        #      ``http_client.get(homepage_url)`` — it doesn't go through
-        #      ``_perform_authed_post`` at all. Wrapping refresh would
-        #      double-gate the refresh-then-retry waterfall (refresh under
-        #      one permit, post-refresh retry waiting for another) and
-        #      let one slow refresh starve every in-flight RPC against
-        #      the same client.
-        #
-        # The wrap is around the *entire* attempt loop (snapshot →
-        # build → post → retry-backoff sleeps) deliberately: releasing
-        # the permit during a 429/5xx backoff would let the next batch of
-        # callers burst in just as the current cohort wakes up to retry,
-        # undoing the smoothing the semaphore exists to provide.
-        #
-        # Future contributors: do NOT move this ``async with`` to wrap
-        # ``rpc_call`` (deadlock) or ``refresh_auth`` (wrong protocol +
-        # starvation). The auth-refresh path is reached via the inner
-        # ``await self._await_refresh()`` below, which itself drops back
-        # through this same critical section on its post-refresh retry
-        # iteration — that's the contract callers depend on.
-        # ---------------------------------------------------------------
-        async with self._get_rpc_semaphore():
-            while True:
-                snapshot = await self._snapshot()
-                url, body, headers = build_request(snapshot)
-
-                try:
-                    if headers:
-                        response = await client.post(url, content=body, headers=headers)
-                    else:
-                        response = await client.post(url, content=body)
-                    response.raise_for_status()
-                except (httpx.HTTPStatusError, httpx.RequestError) as exc:
-                    # --- Auth refresh path ---------------------------------
-                    if (
-                        not refreshed_this_call
-                        and self._refresh_callback is not None
-                        and is_auth_error(exc)
-                    ):
-                        logger.info(
-                            "%s auth error detected, attempting token refresh",
-                            log_label,
-                        )
-                        try:
-                            await self._await_refresh()
-                        except Exception as refresh_error:
-                            logger.warning("Token refresh failed: %s", refresh_error)
-                            # Signal "refresh failed" to the caller via a typed
-                            # transport exception so the RPC mapper can re-raise
-                            # the *original* HTTPStatusError unchanged (matches
-                            # the historical ``_try_refresh_and_retry`` contract
-                            # — see ``test_no_retry_on_cookie_expiration``).
-                            raise _TransportAuthExpired(
-                                f"auth refresh failed for {log_label}",
-                                original=exc,
-                            ) from refresh_error
-                        if self._refresh_retry_delay > 0:
-                            await asyncio.sleep(self._refresh_retry_delay)
-                        logger.info("Token refresh successful, retrying %s", log_label)
-                        refreshed_this_call = True
-                        # Loop around: next iteration takes a FRESH snapshot,
-                        # rebuilds the request body with the new csrf/sid, and
-                        # re-POSTs.
-                        continue
-
-                    # --- 429 rate-limit path --------------------------------
-                    if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429:
-                        retry_after = _parse_retry_after(exc.response.headers.get("retry-after"))
-                        # ``disable_internal_retries`` (T7.B2) suppresses the 429
-                        # retry loop for declared mutating create RPCs whose retries
-                        # would risk duplicate-resource creation. The API-layer
-                        # ``_idempotency.idempotent_create`` wrapper owns the
-                        # probe-then-retry loop instead.
-                        if (
-                            not disable_internal_retries
-                            and rate_limit_retries < self._rate_limit_max_retries
-                        ):
-                            # Sleep budget: honor ``Retry-After`` when the server
-                            # provides a parseable hint; otherwise fall back to
-                            # capped exponential backoff with ±20% jitter (T7.H2
-                            # / audit §11). The fallback mirrors the 5xx path so
-                            # the positive ``rate_limit_max_retries`` default is
-                            # still useful when Google omits the header.
-                            if retry_after is not None:
-                                sleep_seconds: float = retry_after
-                                sleep_source = f"Retry-After={retry_after}s"
-                            else:
-                                backoff = min(2**rate_limit_retries, 30)
-                                backoff += random.uniform(-0.2 * backoff, 0.2 * backoff)  # noqa: S311  # nosec B311 — jitter, not crypto
-                                sleep_seconds = max(0.1, backoff)
-                                sleep_source = f"exp-backoff={sleep_seconds:.1f}s"
-                            logger.warning(
-                                "%s rate-limited (HTTP 429); sleeping (%s) then retrying (%d/%d)",
-                                log_label,
-                                sleep_source,
-                                rate_limit_retries + 1,
-                                self._rate_limit_max_retries,
-                            )
-                            await asyncio.sleep(sleep_seconds)
-                            rate_limit_retries += 1
-                            continue
-                        raise _TransportRateLimited(
-                            f"{log_label} rate-limited (HTTP 429)",
-                            retry_after=retry_after,
-                            response=exc.response,
-                            original=exc,
-                        ) from exc
-
-                    # --- 5xx / network retry path -------------------------------
-                    # Exponential backoff: 5xx responses rarely carry Retry-After
-                    # so we don't use the 429 model. ``httpx.RequestError`` covers
-                    # transient network-layer failures (timeouts, connect errors,
-                    # remote-protocol blips) that are reasonable to retry.
-                    is_server_error = (
-                        isinstance(exc, httpx.HTTPStatusError)
-                        and 500 <= exc.response.status_code < 600
-                    )
-                    is_network_error = isinstance(exc, httpx.RequestError)
-                    if is_server_error or is_network_error:
-                        # ``disable_internal_retries`` (T7.B2) short-circuits the
-                        # 5xx / network retry loop for declared mutating create
-                        # RPCs (e.g. CREATE_NOTEBOOK, ADD_SOURCE) where a naive
-                        # re-POST after a server commit would duplicate the
-                        # resource. The API-layer ``idempotent_create`` wrapper
-                        # owns the probe-then-retry loop instead.
-                        if (
-                            not disable_internal_retries
-                            and server_error_retries < self._server_error_max_retries
-                        ):
-                            # Exponential backoff capped at 30s. The cap blunts
-                            # thundering-herd well past the first few retries
-                            # (every retry beyond ~5 attempts waits exactly 30s),
-                            # but the early retries (1s, 2s, 4s, ...) can still
-                            # synchronize across clients that all failed on the
-                            # same transient backend blip. Add a small ±20% jitter
-                            # so concurrent retries are spread out.
-                            backoff = min(2**server_error_retries, 30)
-                            backoff += random.uniform(-0.2 * backoff, 0.2 * backoff)  # noqa: S311  # nosec B311 — jitter, not crypto
-                            backoff = max(0.1, backoff)
-                            status_label = (
-                                f"HTTP {exc.response.status_code}"  # type: ignore[union-attr]
-                                if is_server_error
-                                else type(exc).__name__
-                            )
-                            logger.warning(
-                                "%s server/network error (%s); backing off %.1fs then retrying (%d/%d)",
-                                log_label,
-                                status_label,
-                                backoff,
-                                server_error_retries + 1,
-                                self._server_error_max_retries,
-                            )
-                            await asyncio.sleep(backoff)
-                            server_error_retries += 1
-                            continue
-                        if is_server_error:
-                            status_error = cast(httpx.HTTPStatusError, exc)
-                            raise _TransportServerError(
-                                f"{log_label} server error "
-                                f"(HTTP {status_error.response.status_code}) after "
-                                f"{server_error_retries} retries",
-                                original=status_error,
-                                response=status_error.response,
-                                status_code=status_error.response.status_code,
-                            ) from exc
-                        raise _TransportServerError(
-                            f"{log_label} network error after {server_error_retries} retries: {exc}",
-                            original=exc,
-                        ) from exc
-
-                    # --- Anything else: propagate the raw transport error ----
-                    elapsed = time.perf_counter() - start
-                    logger.debug(
-                        "%s transport error after %.3fs: %s",
-                        log_label,
-                        elapsed,
-                        exc,
-                    )
-                    raise
-
-                # Success
-                return response
+        """Compatibility wrapper around :class:`AuthedTransport`."""
+        return await self._get_authed_transport().perform_authed_post(
+            build_request=build_request,
+            log_label=log_label,
+            disable_internal_retries=disable_internal_retries,
+        )
 
     async def _await_refresh(self) -> None:
         """Run / join the shared refresh task.
@@ -1376,7 +1335,11 @@ class ClientCore:
         # Every concurrent caller resolves to the same instance because
         # ``_get_refresh_lock`` runs synchronously in a single-threaded
         # asyncio loop, so single-flight task creation below is preserved.
-        async with self._get_refresh_lock():
+        lock = self._get_refresh_lock()
+        wait_start = time.perf_counter()
+        await lock.acquire()
+        self._record_lock_wait(time.perf_counter() - wait_start)
+        try:
             if self._refresh_task is not None and not self._refresh_task.done():
                 refresh_task = self._refresh_task
                 logger.debug("Joining existing refresh task")
@@ -1384,6 +1347,8 @@ class ClientCore:
                 coro = cast(Coroutine[Any, Any, AuthTokens], self._refresh_callback())
                 self._refresh_task = asyncio.create_task(coro)
                 refresh_task = self._refresh_task
+        finally:
+            lock.release()
 
         await asyncio.shield(refresh_task)
 
@@ -1413,60 +1378,64 @@ class ClientCore:
         # this module's siblings.
         from .exceptions import ChatError, NetworkError
 
+        operation_token = await self._begin_transport_post(parse_label)
         try:
-            return await self._perform_authed_post(
-                build_request=build_request,
-                log_label=parse_label,
-            )
-        except _TransportAuthExpired as exc:
-            raise ChatError(
-                f"{parse_label} failed: authentication expired and refresh did not recover"
-            ) from exc
-        except _TransportRateLimited as exc:
-            raise ChatError(
-                f"{parse_label} rate-limited (HTTP 429)."
-                + (
-                    f" Retry after {exc.retry_after} seconds."
-                    if exc.retry_after is not None
-                    else ""
+            try:
+                return await self._perform_authed_post(
+                    build_request=build_request,
+                    log_label=parse_label,
                 )
-            ) from exc
-        except _TransportServerError as exc:
-            if isinstance(exc.original, httpx.HTTPStatusError):
+            except _TransportAuthExpired as exc:
                 raise ChatError(
-                    f"{parse_label} failed with HTTP {exc.original.response.status_code} "
-                    f"after retries: {exc.original}"
+                    f"{parse_label} failed: authentication expired and refresh did not recover"
                 ) from exc
-            # Network-layer failure (RequestError / Timeout).
-            # ``_perform_authed_post`` only wraps ``httpx.RequestError`` into
-            # ``_TransportServerError`` on the network path; this guard keeps
-            # the contract enforced under ``python -O`` (where ``assert``
-            # would be stripped) and gives a clear diagnostic if the
-            # invariant ever drifts.
-            if not isinstance(exc.original, httpx.RequestError):
-                raise TypeError(
-                    f"Unexpected _TransportServerError.original type: {type(exc.original)}"
+            except _TransportRateLimited as exc:
+                raise ChatError(
+                    f"{parse_label} rate-limited (HTTP 429)."
+                    + (
+                        f" Retry after {exc.retry_after} seconds."
+                        if exc.retry_after is not None
+                        else ""
+                    )
                 ) from exc
-            # Preserve the timeout-specific message: TimeoutException is a
-            # subclass of RequestError, so without this branch read/connect
-            # timeouts would surface as a generic "network error after
-            # retries" line and lose the "timed out" signal callers rely on.
-            if isinstance(exc.original, httpx.TimeoutException):
+            except _TransportServerError as exc:
+                if isinstance(exc.original, httpx.HTTPStatusError):
+                    raise ChatError(
+                        f"{parse_label} failed with HTTP {exc.original.response.status_code} "
+                        f"after retries: {exc.original}"
+                    ) from exc
+                # Network-layer failure (RequestError / Timeout).
+                # ``_perform_authed_post`` only wraps ``httpx.RequestError`` into
+                # ``_TransportServerError`` on the network path; this guard keeps
+                # the contract enforced under ``python -O`` (where ``assert``
+                # would be stripped) and gives a clear diagnostic if the
+                # invariant ever drifts.
+                if not isinstance(exc.original, httpx.RequestError):
+                    raise TypeError(
+                        f"Unexpected _TransportServerError.original type: {type(exc.original)}"
+                    ) from exc
+                # Preserve the timeout-specific message: TimeoutException is a
+                # subclass of RequestError, so without this branch read/connect
+                # timeouts would surface as a generic "network error after
+                # retries" line and lose the "timed out" signal callers rely on.
+                if isinstance(exc.original, httpx.TimeoutException):
+                    raise NetworkError(
+                        f"{parse_label} timed out after retries: {exc.original}",
+                        original_error=exc.original,
+                    ) from exc
                 raise NetworkError(
-                    f"{parse_label} timed out after retries: {exc.original}",
+                    f"{parse_label} network error after retries: {exc.original}",
                     original_error=exc.original,
                 ) from exc
-            raise NetworkError(
-                f"{parse_label} network error after retries: {exc.original}",
-                original_error=exc.original,
-            ) from exc
-        except httpx.HTTPStatusError as exc:
-            # Non-5xx / non-401 / non-429 status errors fall through
-            # ``_perform_authed_post``'s "Anything else" branch (e.g. a 404
-            # or unhandled 4xx).
-            raise ChatError(
-                f"{parse_label} failed with HTTP {exc.response.status_code}: {exc}"
-            ) from exc
+            except httpx.HTTPStatusError as exc:
+                # Non-5xx / non-401 / non-429 status errors fall through
+                # ``_perform_authed_post``'s "Anything else" branch (e.g. a 404
+                # or unhandled 4xx).
+                raise ChatError(
+                    f"{parse_label} failed with HTTP {exc.response.status_code}: {exc}"
+                ) from exc
+        finally:
+            await self._finish_transport_post(operation_token)
         # NOTE: bare ``httpx.TimeoutException`` / ``httpx.RequestError``
         # handlers were removed here because ``_perform_authed_post`` always
         # either retries those errors or wraps them in
@@ -1531,9 +1500,13 @@ class ClientCore:
                 disable_internal_retries=disable_internal_retries,
             )
 
-        _reqid_token = set_request_id()
+        method_name = getattr(method, "name", str(method))
+        operation_token = await self._begin_transport_post(f"RPC {method_name}")
+        self._increment_metrics(rpc_calls_started=1)
+        start = time.perf_counter()
+        _reqid_token = None if get_request_id() is not None else set_request_id()
         try:
-            return await self._rpc_call_impl(
+            result = await self._rpc_call_impl(
                 method,
                 params,
                 source_path,
@@ -1541,8 +1514,35 @@ class ClientCore:
                 _is_retry,
                 disable_internal_retries=disable_internal_retries,
             )
+        except Exception as exc:
+            elapsed = time.perf_counter() - start
+            self._increment_metrics(rpc_calls_failed=1, rpc_latency_seconds_total=elapsed)
+            await self._emit_rpc_event(
+                RpcTelemetryEvent(
+                    method=method_name,
+                    status="error",
+                    elapsed_seconds=elapsed,
+                    request_id=get_request_id(),
+                    error_type=type(exc).__name__,
+                )
+            )
+            raise
+        else:
+            elapsed = time.perf_counter() - start
+            self._increment_metrics(rpc_calls_succeeded=1, rpc_latency_seconds_total=elapsed)
+            await self._emit_rpc_event(
+                RpcTelemetryEvent(
+                    method=method_name,
+                    status="success",
+                    elapsed_seconds=elapsed,
+                    request_id=get_request_id(),
+                )
+            )
+            return result
         finally:
-            reset_request_id(_reqid_token)
+            if _reqid_token is not None:
+                reset_request_id(_reqid_token)
+            await self._finish_transport_post(operation_token)
 
     async def _rpc_call_impl(
         self,
@@ -1554,243 +1554,31 @@ class ClientCore:
         *,
         disable_internal_retries: bool = False,
     ) -> Any:
-        # Caller (rpc_call) has already verified self._http_client is not None;
-        # re-assert for mypy narrowing through this helper.
-        assert self._http_client is not None
-        start = time.perf_counter()
-        logger.debug("RPC %s starting", method.name)
-
-        # Resolve the RPC id ONCE per logical call. ``NOTEBOOKLM_RPC_OVERRIDES``
-        # lets users self-patch when Google rotates an obfuscated method id;
-        # the resolved value MUST flow into both the URL's ``rpcids=`` query
-        # param and the request body's ``f.req`` payload (the wire format
-        # treats a mismatch as malformed). Resolving once also means decode
-        # below uses the same id we asked the server for.
-        resolved_id = resolve_rpc_id(method.name, method.value)
-
-        # ``_perform_authed_post`` calls this factory once per HTTP attempt;
-        # on retry it passes a fresh snapshot so the body is rebuilt with the
-        # refreshed CSRF and the URL with the refreshed session id /
-        # authuser. Capturing ``self.auth.csrf_token`` here directly would
-        # snapshot at outer-call time and replay a stale token on retry.
-        rpc_request = encode_rpc_request(method, params, rpc_id_override=resolved_id)
-
-        def _build(snapshot: _AuthSnapshot) -> tuple[str, str, dict[str, str]]:
-            # T7.F2: both the URL (via ``_build_url(snapshot, ...)``) and
-            # the body (via ``snapshot.csrf_token``) now consume the
-            # *same* frozen ``_AuthSnapshot`` captured under
-            # ``_auth_snapshot_lock``. Pre-fix this factory passed only
-            # ``snapshot.csrf_token`` to the body while ``_build_url``
-            # re-read ``self.auth.session_id`` LIVE — a torn read that
-            # let a concurrent refresh slip a new sid into the URL while
-            # the body still carried the old csrf. Now URL + body are
-            # generation-coherent for the lifetime of this attempt; cookie
-            # coherence with the snapshot is still upheld by the no-await
-            # invariant between ``_snapshot()`` returning and the
-            # ``client.post(...)`` call inside ``_perform_authed_post``
-            # (see the AST guards in
-            # ``tests/unit/test_concurrency_refresh_race.py``).
-            url = self._build_url(method, snapshot, source_path, rpc_id_override=resolved_id)
-            body = build_request_body(rpc_request, snapshot.csrf_token)
-            return url, body, {}
-
-        try:
-            response = await self._perform_authed_post(
-                build_request=_build,
-                log_label=f"RPC {method.name}",
-                disable_internal_retries=disable_internal_retries,
-            )
-        except _TransportAuthExpired as exc:
-            # Refresh callback raised. Historical contract:
-            # the *original* transport exception escapes with the refresh
-            # error attached via ``__cause__`` (already chained inside
-            # ``_perform_authed_post``). No status-code mapping happens for
-            # this path — callers that catch :class:`httpx.HTTPStatusError`
-            # see exactly what they used to see pre-extraction.
-            raise exc.original from exc.__cause__
-        except _TransportRateLimited as exc:
-            elapsed = time.perf_counter() - start
-            logger.error(
-                "RPC %s failed after %.3fs: HTTP 429",
-                method.name,
-                elapsed,
-            )
-            msg = f"API rate limit exceeded calling {method.name}"
-            if exc.retry_after:
-                msg += f". Retry after {exc.retry_after} seconds"
-            raise RateLimitError(
-                msg,
-                method_id=method.value,
-                retry_after=exc.retry_after,
-            ) from exc.original
-        except _TransportServerError as exc:
-            elapsed = time.perf_counter() - start
-            # Translate the budget-exhaustion signal back into the historical
-            # RPC error shape: 5xx → ServerError; network → NetworkError /
-            # RPCTimeoutError. ``_raise_rpc_error_from_*`` already does the
-            # right mapping for the underlying ``original`` exception.
-            if isinstance(exc.original, httpx.HTTPStatusError):
-                logger.error(
-                    "RPC %s failed after %.3fs: HTTP %s (server-error retries exhausted)",
-                    method.name,
-                    elapsed,
-                    exc.original.response.status_code,
-                )
-                self._raise_rpc_error_from_http_status(exc.original, method)
-            else:
-                # ``_perform_authed_post`` only wraps ``httpx.RequestError``
-                # into ``_TransportServerError`` on the network path; this
-                # guard keeps the contract enforced under ``python -O``
-                # (where ``assert`` would be stripped).
-                if not isinstance(exc.original, httpx.RequestError):
-                    raise TypeError(
-                        f"Unexpected _TransportServerError.original type: {type(exc.original)}"
-                    ) from exc
-                logger.error(
-                    "RPC %s failed after %.3fs: %s (server-error retries exhausted)",
-                    method.name,
-                    elapsed,
-                    exc.original,
-                )
-                self._raise_rpc_error_from_request_error(exc.original, method)
-        except httpx.HTTPStatusError as exc:
-            elapsed = time.perf_counter() - start
-            logger.error(
-                "RPC %s failed after %.3fs: HTTP %s",
-                method.name,
-                elapsed,
-                exc.response.status_code,
-            )
-            self._raise_rpc_error_from_http_status(exc, method)
-        # NOTE: bare ``httpx.RequestError`` handler was removed here because
-        # ``_perform_authed_post`` always either retries network-layer
-        # errors or wraps them in ``_TransportServerError`` (handled above),
-        # so they cannot reach this scope.
-
-        # ---------- Decode -------------------------------------------------
-        # Decode-time auth retry stays RPC-specific: Google sometimes
-        # returns a 200 with an auth-shaped RPCError payload (the body says
-        # "authentication expired" instead of a 401 status code). The chat
-        # streaming format doesn't have this pattern, so the retry lives
-        # here, not in ``_perform_authed_post``.
-        try:
-            # The server echoes back whatever RPC id we sent on the wire, so
-            # decode against the resolved id (override-aware) rather than the
-            # canonical ``method.value`` — otherwise an override would parse
-            # as "RPC id not found in response".
-            result = decode_response(response.text, resolved_id, allow_null=allow_null)
-            elapsed = time.perf_counter() - start
-            logger.debug("RPC %s completed in %.3fs", method.name, elapsed)
-            return result
-        except RPCError as e:
-            elapsed = time.perf_counter() - start
-
-            # Check if this is an auth error and we can retry
-            if not _is_retry and self._refresh_callback and is_auth_error(e):
-                refreshed = await self._try_refresh_and_retry(
-                    method,
-                    params,
-                    source_path,
-                    allow_null,
-                    e,
-                    disable_internal_retries=disable_internal_retries,
-                )
-                if refreshed is not None:
-                    return refreshed
-
-            logger.error("RPC %s failed after %.3fs", method.name, elapsed)
-            raise
-        except Exception as e:
-            elapsed = time.perf_counter() - start
-            logger.error("RPC %s failed after %.3fs: %s", method.name, elapsed, e)
-            raise RPCError(
-                f"Failed to decode response for {method.name}: {e}",
-                method_id=method.value,
-            ) from e
+        """Compatibility wrapper around :class:`RpcExecutor`."""
+        return await self._get_rpc_executor().execute(
+            method,
+            params,
+            source_path,
+            allow_null,
+            _is_retry,
+            disable_internal_retries=disable_internal_retries,
+        )
 
     def _raise_rpc_error_from_http_status(
         self,
         exc: httpx.HTTPStatusError,
         method: RPCMethod,
     ) -> NoReturn:
-        """Map an HTTP-status failure onto the RPC error hierarchy.
-
-        Centralizes the status-to-exception mapping that historically lived
-        inline in ``_rpc_call_impl``. Always raises — typed ``NoReturn`` so
-        mypy sees the caller's control flow terminates here.
-        """
-        status = exc.response.status_code
-
-        if status == 429:
-            # _perform_authed_post normally raises ``_TransportRateLimited``
-            # before reaching here. This branch covers callers that bypass
-            # the helper or a 429 surfacing after an auth retry.
-            retry_after = _parse_retry_after(exc.response.headers.get("retry-after"))
-            msg = f"API rate limit exceeded calling {method.name}"
-            if retry_after:
-                msg += f". Retry after {retry_after} seconds"
-            raise RateLimitError(msg, method_id=method.value, retry_after=retry_after) from exc
-
-        if 500 <= status < 600:
-            raise ServerError(
-                f"Server error {status} calling {method.name}: {exc.response.reason_phrase}",
-                method_id=method.value,
-                status_code=status,
-            ) from exc
-
-        if 400 <= status < 500 and status not in (401, 403):
-            raise ClientError(
-                f"Client error {status} calling {method.name}: {exc.response.reason_phrase}",
-                method_id=method.value,
-                status_code=status,
-            ) from exc
-
-        # 401/403 or other: Generic RPCError (auth retry already attempted by
-        # _perform_authed_post when a refresh callback was configured).
-        raise RPCError(
-            f"HTTP {status} calling {method.name}: {exc.response.reason_phrase}",
-            method_id=method.value,
-        ) from exc
+        """Compatibility wrapper around :class:`RpcExecutor`."""
+        self._get_rpc_executor().raise_rpc_error_from_http_status(exc, method)
 
     def _raise_rpc_error_from_request_error(
         self,
         exc: httpx.RequestError,
         method: RPCMethod,
     ) -> NoReturn:
-        """Map a non-HTTPStatus transport failure onto NetworkError/RPCTimeoutError.
-
-        Always raises — typed ``NoReturn`` so mypy treats the caller's
-        control flow as terminating here, preventing an unbound-``response``
-        warning in the decode block of ``_rpc_call_impl``.
-        """
-        # Check ConnectTimeout first (more specific than general TimeoutException)
-        if isinstance(exc, httpx.ConnectTimeout):
-            raise NetworkError(
-                f"Connection timed out calling {method.name}: {exc}",
-                method_id=method.value,
-                original_error=exc,
-            ) from exc
-
-        if isinstance(exc, httpx.TimeoutException):
-            raise RPCTimeoutError(
-                f"Request timed out calling {method.name}",
-                method_id=method.value,
-                timeout_seconds=self._timeout,
-                original_error=exc,
-            ) from exc
-
-        if isinstance(exc, httpx.ConnectError):
-            raise NetworkError(
-                f"Connection failed calling {method.name}: {exc}",
-                method_id=method.value,
-                original_error=exc,
-            ) from exc
-
-        raise NetworkError(
-            f"Request failed calling {method.name}: {exc}",
-            method_id=method.value,
-            original_error=exc,
-        ) from exc
+        """Compatibility wrapper around :class:`RpcExecutor`."""
+        self._get_rpc_executor().raise_rpc_error_from_request_error(exc, method)
 
     async def _try_refresh_and_retry(
         self,
@@ -1802,59 +1590,13 @@ class ClientCore:
         *,
         disable_internal_retries: bool = False,
     ) -> Any | None:
-        """Attempt to refresh auth tokens and retry the RPC call.
-
-        Uses a shared task pattern to ensure only one refresh operation runs
-        at a time. Concurrent callers wait on the same task, preventing
-        redundant refresh calls under high concurrency.
-
-        Args:
-            method: The RPC method to retry.
-            params: Original parameters.
-            source_path: Original source path.
-            allow_null: Original allow_null setting.
-            original_error: The auth error that triggered this retry.
-            disable_internal_retries: When True, suppress the inner 5xx /
-                429 / network retry loop on the post-refresh ``rpc_call``,
-                so transport failures are surfaced immediately for the
-                caller's idempotency wrapper to handle.
-
-        Returns:
-            The RPC result if retry succeeds, None if refresh failed.
-
-        Raises:
-            The original error (with refresh error as cause) if refresh fails.
-        """
-        logger.info(
-            "RPC %s auth error detected, attempting token refresh",
-            method.name,
-        )
-
-        # Delegate the shared-task + lock dance to ``_await_refresh`` so this
-        # decode-time retry path stays in lockstep with the transport-time
-        # path inside ``_perform_authed_post``. On refresh failure, surface
-        # the *original* RPC decode error (not the refresh error) so callers
-        # see the symptom they originally hit — refresh failure is attached
-        # as ``__cause__``.
-        try:
-            await self._await_refresh()
-        except Exception as refresh_error:
-            logger.warning("Token refresh failed: %s", refresh_error)
-            raise original_error from refresh_error
-
-        # Brief delay before retry to avoid hammering the API
-        if self._refresh_retry_delay > 0:
-            await asyncio.sleep(self._refresh_retry_delay)
-
-        logger.info("Token refresh successful, retrying RPC %s", method.name)
-
-        # Retry with refreshed tokens
-        return await self.rpc_call(
+        """Compatibility wrapper around :class:`RpcExecutor`."""
+        return await self._get_rpc_executor().try_refresh_and_retry(
             method,
             params,
             source_path,
             allow_null,
-            _is_retry=True,
+            original_error,
             disable_internal_retries=disable_internal_retries,
         )
 
@@ -1886,21 +1628,12 @@ class ClientCore:
             answer: The AI's response.
             turn_number: The turn number in the conversation.
         """
-        is_new_conversation = conversation_id not in self._conversation_cache
-
-        # Only evict when adding a NEW conversation at capacity
-        if is_new_conversation:
-            while len(self._conversation_cache) >= MAX_CONVERSATION_CACHE_SIZE:
-                # popitem(last=False) removes oldest entry (FIFO)
-                self._conversation_cache.popitem(last=False)
-            self._conversation_cache[conversation_id] = []
-
-        self._conversation_cache[conversation_id].append(
-            {
-                "query": query,
-                "answer": answer,
-                "turn_number": turn_number,
-            }
+        self._conversation_cache_manager.cache_conversation_turn(
+            conversation_id,
+            query,
+            answer,
+            turn_number,
+            max_size=MAX_CONVERSATION_CACHE_SIZE,
         )
 
     def get_cached_conversation(self, conversation_id: str) -> list[dict[str, Any]]:
@@ -1912,7 +1645,7 @@ class ClientCore:
         Returns:
             List of cached turns, or empty list if not found.
         """
-        return self._conversation_cache.get(conversation_id, [])
+        return self._conversation_cache_manager.get_cached_conversation(conversation_id)
 
     def clear_conversation_cache(self, conversation_id: str | None = None) -> bool:
         """Clear conversation cache.
@@ -1923,14 +1656,16 @@ class ClientCore:
         Returns:
             True if cache was cleared.
         """
-        if conversation_id:
-            if conversation_id in self._conversation_cache:
-                del self._conversation_cache[conversation_id]
-                return True
-            return False
-        else:
-            self._conversation_cache.clear()
-            return True
+        return self._conversation_cache_manager.clear(conversation_id)
+
+    @property
+    def _conversation_cache(self) -> OrderedDict[str, list[dict[str, Any]]]:
+        """Compatibility view of the conversation cache backing mapping."""
+        return self._conversation_cache_manager.conversations
+
+    @_conversation_cache.setter
+    def _conversation_cache(self, value: OrderedDict[str, list[dict[str, Any]]]) -> None:
+        self._conversation_cache_manager = ConversationCache(value)
 
     async def get_source_ids(self, notebook_id: str) -> list[str]:
         """Extract all source IDs from a notebook.

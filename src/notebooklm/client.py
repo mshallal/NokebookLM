@@ -19,17 +19,21 @@ Example:
         result = await client.chat.ask(notebook_id, "What is this about?")
 """
 
+from __future__ import annotations
+
 import dataclasses
 import logging
 import os
+from collections.abc import Callable
 from pathlib import Path
 from types import TracebackType
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import httpx
 
 if TYPE_CHECKING:
-    from .types import ConnectionLimits
+    from .rpc import RPCMethod
+    from .types import ClientMetricsSnapshot, ConnectionLimits, RpcTelemetryEvent
 
 from ._artifacts import ArtifactsAPI
 from ._chat import ChatAPI
@@ -98,10 +102,11 @@ class NotebookLMClient:
         keepalive_min_interval: float = DEFAULT_KEEPALIVE_MIN_INTERVAL,
         rate_limit_max_retries: int = 3,
         server_error_max_retries: int = 3,
-        limits: "ConnectionLimits | None" = None,
+        limits: ConnectionLimits | None = None,
         max_concurrent_uploads: int | None = DEFAULT_MAX_CONCURRENT_UPLOADS,
         max_concurrent_rpcs: int | None = DEFAULT_MAX_CONCURRENT_RPCS,
         upload_timeout: httpx.Timeout | None = None,
+        on_rpc_event: Callable[[RpcTelemetryEvent], object] | None = None,
     ):
         """Initialize the NotebookLM client.
 
@@ -177,6 +182,11 @@ class NotebookLMClient:
                 fields will fall back to httpx's own 5.0s defaults rather
                 than the original 10.0s connect. Defaults are NOT changed
                 silently for back-compat (audit §20 / T7.H3).
+            on_rpc_event: Optional sync or async callback invoked after each
+                logical RPC succeeds or fails. The callback receives a
+                backend-agnostic ``RpcTelemetryEvent`` so applications can
+                forward telemetry to logging, Prometheus, OpenTelemetry, or
+                another metrics backend without this package depending on one.
         """
         # Normalize the effective storage path onto the auth object so every
         # downstream code path (refresh_auth, ClientCore.close on-close save,
@@ -246,6 +256,7 @@ class NotebookLMClient:
             limits=limits,
             max_concurrent_uploads=max_concurrent_uploads,
             max_concurrent_rpcs=max_concurrent_rpcs,
+            on_rpc_event=on_rpc_event,
         )
 
         # Initialize sub-client APIs.
@@ -266,7 +277,7 @@ class NotebookLMClient:
         """Get the authentication tokens."""
         return self._core.auth
 
-    async def __aenter__(self) -> "NotebookLMClient":
+    async def __aenter__(self) -> NotebookLMClient:
         """Open the client connection."""
         logger.debug("Opening NotebookLM client")
         await self._core.open()
@@ -289,7 +300,7 @@ class NotebookLMClient:
         """
         logger.debug("Closing NotebookLM client")
         try:
-            await self._core.close()
+            await self.close()
         except BaseException as close_exc:
             if exc_val is not None:
                 logger.warning(
@@ -298,6 +309,75 @@ class NotebookLMClient:
                 )
                 return
             raise
+
+    async def drain(self, timeout: float | None = None) -> None:
+        """Stop accepting new operations and wait for in-flight operations to finish."""
+        await self._core.drain(timeout=timeout)
+
+    async def close(
+        self,
+        *,
+        drain: bool = False,
+        drain_timeout: float | None = None,
+    ) -> None:
+        """Close the client.
+
+        Pass ``drain=True`` to stop accepting new operations and wait for
+        in-flight operations to finish before closing the transport. If the
+        drain deadline is exceeded, the transport is still closed and the
+        timeout is re-raised.
+        """
+        if drain:
+            try:
+                await self.drain(timeout=drain_timeout)
+            except TimeoutError as drain_exc:
+                try:
+                    await self._core.close()
+                except Exception as close_exc:
+                    logger.warning(
+                        "Suppressing close() error after drain timeout to preserve timeout "
+                        "signal: %s",
+                        close_exc,
+                    )
+                    raise drain_exc from close_exc
+                raise
+            else:
+                await self._core.close()
+                return
+        await self._core.close()
+
+    def metrics_snapshot(self) -> ClientMetricsSnapshot:
+        """Return cumulative observability counters for this client."""
+        return self._core.metrics_snapshot()
+
+    async def rpc_call(
+        self,
+        method: RPCMethod,
+        params: list[Any],
+        source_path: str = "/",
+        allow_null: bool = False,
+        _is_retry: bool = False,
+        *,
+        disable_internal_retries: bool = False,
+    ) -> Any:
+        """Make a raw NotebookLM RPC call.
+
+        This is the public escape hatch for advanced callers who need an
+        undocumented RPC before a typed API exists. Prefer the namespaced APIs
+        (``client.notebooks``, ``client.sources``, etc.) when possible. Import
+        ``RPCMethod`` from ``notebooklm.rpc``. The ``_is_retry`` parameter is
+        exposed only to mirror ``ClientCore.rpc_call`` exactly; callers should
+        leave it at the default unless they are intentionally reproducing core
+        retry behavior.
+        """
+        return await self._core.rpc_call(
+            method=method,
+            params=params,
+            source_path=source_path,
+            allow_null=allow_null,
+            _is_retry=_is_retry,
+            disable_internal_retries=disable_internal_retries,
+        )
 
     @property
     def is_connected(self) -> bool:
@@ -314,11 +394,12 @@ class NotebookLMClient:
         keepalive_min_interval: float = DEFAULT_KEEPALIVE_MIN_INTERVAL,
         rate_limit_max_retries: int = 3,
         server_error_max_retries: int = 3,
-        limits: "ConnectionLimits | None" = None,
+        limits: ConnectionLimits | None = None,
         max_concurrent_uploads: int | None = DEFAULT_MAX_CONCURRENT_UPLOADS,
         max_concurrent_rpcs: int | None = DEFAULT_MAX_CONCURRENT_RPCS,
         upload_timeout: httpx.Timeout | None = None,
-    ) -> "NotebookLMClient":
+        on_rpc_event: Callable[[RpcTelemetryEvent], object] | None = None,
+    ) -> NotebookLMClient:
         """Create a client from Playwright storage state file.
 
         This is the recommended way to create a client for programmatic use.
@@ -360,6 +441,8 @@ class NotebookLMClient:
                 POST. ``None`` (default) preserves the original hardcoded
                 values for back-compat. See :class:`NotebookLMClient` for
                 full semantics.
+            on_rpc_event: Optional sync or async callback invoked after each
+                logical RPC succeeds or fails.
 
         Returns:
             NotebookLMClient instance (not yet connected).
@@ -397,6 +480,7 @@ class NotebookLMClient:
             max_concurrent_uploads=max_concurrent_uploads,
             max_concurrent_rpcs=max_concurrent_rpcs,
             upload_timeout=upload_timeout,
+            on_rpc_event=on_rpc_event,
         )
 
     async def refresh_auth(self) -> AuthTokens:
@@ -449,18 +533,11 @@ class NotebookLMClient:
         # it never returns None — narrow the type for mypy and tolerate the
         # (unreachable) None branch without crashing.
         # T7.F2: serialize the csrf_token / session_id mutation with
-        # ``ClientCore._snapshot()`` via ``_auth_snapshot_lock`` so a
-        # concurrent in-flight RPC can't observe a torn ``(csrf, sid)``
-        # pair (one field from the OLD generation, the other from the
-        # NEW). The critical section is intentionally tiny — only the two
-        # scalar writes — and contains no ``await``s. ``update_auth_headers``
-        # below stays outside the lock: it reassigns ``auth.cookie_jar``
-        # to the same ``self._http_client.cookies`` object, which is
-        # already the source of truth on the wire (per the AST guard in
-        # ``tests/unit/test_concurrency_refresh_race.py``).
-        async with self._core._get_auth_snapshot_lock():
-            self._core.auth.csrf_token = csrf or ""
-            self._core.auth.session_id = sid or ""
+        # ``ClientCore._snapshot()`` via ``ClientCore.update_auth_tokens`` so a
+        # concurrent in-flight RPC can't observe a torn ``(csrf, sid)`` pair.
+        # Keep the historical normalization where an unreachable ``None`` from
+        # strict extraction is written as an empty string.
+        await self._core.update_auth_tokens(csrf or "", sid or "")
 
         # CRITICAL: Update the HTTP client headers with new auth tokens
         # Without this, the client continues using stale credentials

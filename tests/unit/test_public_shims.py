@@ -9,9 +9,121 @@ Plan: .sisyphus/plans/private-module-boundary.md
 from __future__ import annotations
 
 import importlib
+import logging
+import warnings
 from types import ModuleType
+from unittest.mock import AsyncMock
 
 import pytest
+
+# ---------------------------------------------------------------------------
+# PR-T2 section: documented public import manifest
+#
+# This is the public import surface documented by PR-T1. Keep this manifest
+# explicit: if docs add a new supported import path, add it here in the same PR;
+# if docs intentionally remove one, remove it here with the docs change.
+# ---------------------------------------------------------------------------
+
+
+_DOCUMENTED_PUBLIC_IMPORTS = {
+    "notebooklm": [
+        "ArtifactType",
+        "AudioFormat",
+        "AudioLength",
+        "AuthTokens",
+        "ChatGoal",
+        "ChatResponseLength",
+        "ConnectionLimits",
+        "correlation_id",
+        "ExportType",
+        "NonIdempotentRetryError",
+        "NotebookLMClient",
+        "QuizDifficulty",
+        "QuizQuantity",
+        "ReportFormat",
+        "RPCError",
+        "SharePermission",
+        "ShareViewLevel",
+        "SourceType",
+        "VideoFormat",
+        "VideoStyle",
+    ],
+    "notebooklm.auth": [
+        "AuthTokens",
+        "convert_rookiepy_cookies_to_storage_state",
+        "OPTIONAL_COOKIE_DOMAINS",
+        "OPTIONAL_COOKIE_DOMAINS_BY_LABEL",
+        "REQUIRED_COOKIE_DOMAINS",
+    ],
+    "notebooklm.config": [
+        "DEFAULT_BASE_URL",
+        "get_base_url",
+    ],
+    "notebooklm.log": [
+        "install_redaction",
+    ],
+    "notebooklm.research": [
+        "extract_report_urls",
+        "normalize_url",
+        "select_cited_sources",
+    ],
+    "notebooklm.rpc": [
+        "RPCMethod",
+    ],
+    "notebooklm.types": [
+        "ConnectionLimits",
+    ],
+    "notebooklm.urls": [
+        "is_google_auth_redirect",
+        "is_youtube_url",
+    ],
+}
+
+
+@pytest.mark.parametrize(
+    ("module_name", "public_name"),
+    [
+        pytest.param(module_name, public_name, id=f"{module_name}:{public_name}")
+        for module_name, public_names in _DOCUMENTED_PUBLIC_IMPORTS.items()
+        for public_name in public_names
+    ],
+)
+def test_documented_public_import_manifest_resolves(
+    module_name: str,
+    public_name: str,
+) -> None:
+    """Every documented public import from PR-T1 must remain importable."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        module = __import__(module_name, fromlist=[public_name])
+
+    sentinel = object()
+    assert getattr(module, public_name, sentinel) is not sentinel
+
+
+def test_public_import_manifest_has_no_duplicates() -> None:
+    """The manifest should stay reviewable and deterministic."""
+    for module_name, public_names in _DOCUMENTED_PUBLIC_IMPORTS.items():
+        assert public_names == sorted(public_names, key=str.lower), (
+            f"{module_name} manifest entries must be sorted case-insensitively"
+        )
+        assert len(public_names) == len(set(public_names)), (
+            f"{module_name} manifest contains duplicate entries"
+        )
+
+
+def test_public_facade_imports_are_identity_reexports() -> None:
+    """Compatibility facades must keep returning the canonical public objects."""
+    import notebooklm
+    import notebooklm.auth as public_auth
+    import notebooklm.rpc as public_rpc
+    import notebooklm.rpc.types as rpc_types
+    import notebooklm.types as public_types
+
+    assert notebooklm.AuthTokens is public_auth.AuthTokens
+    assert notebooklm.ConnectionLimits is public_types.ConnectionLimits
+    assert public_rpc.RPCMethod is rpc_types.RPCMethod
+
 
 # ---------------------------------------------------------------------------
 # PR-A section: notebooklm.research public surface
@@ -176,6 +288,300 @@ def test_log_shim_exposes_install_redaction():
     from notebooklm.log import install_redaction
 
     assert callable(install_redaction)
+
+
+# ---------------------------------------------------------------------------
+# PR-T1 API contract section: public raw-RPC and documented facade imports
+# ---------------------------------------------------------------------------
+
+
+def test_rpc_method_uses_documented_power_user_import_path() -> None:
+    """Raw-RPC examples use notebooklm.rpc.RPCMethod, not notebooklm.types."""
+    from notebooklm.rpc import RPCMethod
+    from notebooklm.rpc.types import RPCMethod as CanonicalRPCMethod
+
+    assert RPCMethod is CanonicalRPCMethod
+
+
+def test_rpc_method_is_not_reexported_from_notebooklm_types() -> None:
+    """RPCMethod is intentionally not part of notebooklm.types in this phase."""
+    import notebooklm.types as public_types
+
+    assert "RPCMethod" not in public_types.__all__
+    assert not hasattr(public_types, "RPCMethod")
+
+
+def test_auth_cookie_domain_constants_are_facade_exports() -> None:
+    """Cookie-domain tiers remain importable from notebooklm.auth."""
+    from notebooklm.auth import (
+        OPTIONAL_COOKIE_DOMAINS,
+        OPTIONAL_COOKIE_DOMAINS_BY_LABEL,
+        REQUIRED_COOKIE_DOMAINS,
+    )
+
+    assert isinstance(REQUIRED_COOKIE_DOMAINS, frozenset)
+    assert isinstance(OPTIONAL_COOKIE_DOMAINS, frozenset)
+    assert isinstance(OPTIONAL_COOKIE_DOMAINS_BY_LABEL, dict)
+    assert frozenset().union(*OPTIONAL_COOKIE_DOMAINS_BY_LABEL.values()) == OPTIONAL_COOKIE_DOMAINS
+
+
+# ---------------------------------------------------------------------------
+# PR-T3A section: notebooklm.auth first-party compatibility surface
+#
+# This is narrower than a future public API decision. It only freezes the names
+# that current first-party modules, CLI code, tests, and docs may rely on while
+# Phase 2 is free to move auth internals underneath ``notebooklm._auth``.
+# Removing one of these names from ``notebooklm.auth`` requires a separate
+# deprecation/migration plan, not an internal-module move PR.
+#
+# Underscored entries are compatibility-only for non-CLI first-party callers;
+# the CLI boundary test still forbids CLI modules from importing private names
+# out of ``notebooklm.auth``. Other auth names, such as ``flatten_cookie_map``,
+# are intentionally outside this enforced move-safety manifest unless added by
+# a separate public or first-party compatibility decision.
+# ---------------------------------------------------------------------------
+
+
+_AUTH_FIRST_PARTY_COMPATIBILITY_NAMES = [
+    "_auth_domain_priority",
+    "_EXTRACTION_HINT",
+    "_find_cookie_for_storage",
+    "_has_valid_secondary_binding",
+    "_is_allowed_auth_domain",
+    "_is_allowed_cookie_domain",
+    "_is_google_domain",
+    "_rotate_cookies",
+    "_run_refresh_cmd",
+    "_SECONDARY_BINDING_WARNED",
+    "_split_refresh_cmd",
+    "_update_cookie_input",
+    "_validate_required_cookies",
+    "Account",
+    "advance_cookie_snapshot_after_save",
+    "ALLOWED_COOKIE_DOMAINS",
+    "authuser_query",
+    "AuthTokens",
+    "build_cookie_jar",
+    "build_httpx_cookies_from_storage",
+    "clear_account_metadata",
+    "convert_rookiepy_cookies_to_storage_state",
+    "CookieSaveResult",
+    "CookieSnapshot",
+    "CookieSnapshotKey",
+    "CookieSnapshotValue",
+    "enumerate_accounts",
+    "extract_cookies_from_storage",
+    "extract_cookies_with_domains",
+    "extract_csrf_from_html",
+    "extract_email_from_html",
+    "extract_session_id_from_html",
+    "extract_wiz_field",
+    "fetch_tokens",
+    "fetch_tokens_with_domains",
+    "format_authuser_value",
+    "get_account_email_for_storage",
+    "get_authuser_for_storage",
+    "GOOGLE_REGIONAL_CCTLDS",
+    "KEEPALIVE_ROTATE_URL",
+    "load_auth_from_storage",
+    "load_httpx_cookies",
+    "MINIMUM_REQUIRED_COOKIES",
+    "normalize_cookie_map",
+    "NOTEBOOKLM_DISABLE_KEEPALIVE_POKE_ENV",
+    "NOTEBOOKLM_REFRESH_CMD_ENV",
+    "NOTEBOOKLM_REFRESH_CMD_USE_SHELL_ENV",
+    "OPTIONAL_COOKIE_DOMAINS",
+    "OPTIONAL_COOKIE_DOMAINS_BY_LABEL",
+    "read_account_metadata",
+    "REQUIRED_COOKIE_DOMAINS",
+    "save_cookies_to_storage",
+    "snapshot_cookie_jar",
+    "write_account_metadata",
+]
+
+
+@pytest.mark.parametrize("name", _AUTH_FIRST_PARTY_COMPATIBILITY_NAMES)
+def test_auth_first_party_compatibility_manifest_resolves(name: str) -> None:
+    """Phase 2 internals may move, but first-party callers keep notebooklm.auth."""
+    import notebooklm.auth as auth
+
+    assert hasattr(auth, name), f"notebooklm.auth.{name} disappeared"
+
+
+def test_auth_first_party_compatibility_manifest_has_no_duplicates() -> None:
+    """The enforced compatibility manifest should stay reviewable."""
+    assert len(_AUTH_FIRST_PARTY_COMPATIBILITY_NAMES) == len(
+        set(_AUTH_FIRST_PARTY_COMPATIBILITY_NAMES)
+    )
+
+
+def test_auth_cookie_policy_facade_delegates_to_private_module() -> None:
+    """Policy constants/helpers live in _auth while notebooklm.auth stays compatible."""
+    import notebooklm.auth as auth
+    from notebooklm._auth import cookie_policy
+
+    assert auth.REQUIRED_COOKIE_DOMAINS is cookie_policy.REQUIRED_COOKIE_DOMAINS
+    assert auth.OPTIONAL_COOKIE_DOMAINS is cookie_policy.OPTIONAL_COOKIE_DOMAINS
+    assert auth.OPTIONAL_COOKIE_DOMAINS_BY_LABEL is cookie_policy.OPTIONAL_COOKIE_DOMAINS_BY_LABEL
+    assert auth.ALLOWED_COOKIE_DOMAINS is cookie_policy.ALLOWED_COOKIE_DOMAINS
+    assert auth.GOOGLE_REGIONAL_CCTLDS is cookie_policy.GOOGLE_REGIONAL_CCTLDS
+    assert auth.MINIMUM_REQUIRED_COOKIES is cookie_policy.MINIMUM_REQUIRED_COOKIES
+    assert auth._auth_domain_priority is cookie_policy._auth_domain_priority
+    assert auth._is_google_domain is cookie_policy._is_google_domain
+    assert auth._is_allowed_auth_domain is cookie_policy._is_allowed_auth_domain
+    assert auth._is_allowed_cookie_domain is cookie_policy._is_allowed_cookie_domain
+
+
+def test_auth_cookie_conversion_facade_delegates_to_private_module() -> None:
+    """Cookie conversion/jar helpers live in _auth while auth.py stays compatible."""
+    import notebooklm.auth as auth
+    from notebooklm._auth import cookies
+
+    assert auth.normalize_cookie_map is cookies.normalize_cookie_map
+    assert auth.flatten_cookie_map is cookies.flatten_cookie_map
+    assert auth.convert_rookiepy_cookies_to_storage_state is (
+        cookies.convert_rookiepy_cookies_to_storage_state
+    )
+    assert auth.extract_cookies_from_storage is cookies.extract_cookies_from_storage
+    assert auth.extract_cookies_with_domains is cookies.extract_cookies_with_domains
+    assert auth.load_httpx_cookies is cookies.load_httpx_cookies
+    assert auth.build_httpx_cookies_from_storage is cookies.build_httpx_cookies_from_storage
+    assert auth.build_cookie_jar is cookies.build_cookie_jar
+    assert auth._cookie_is_http_only is cookies._cookie_is_http_only
+    assert auth._cookie_map_from_jar is cookies._cookie_map_from_jar
+    assert auth._cookie_to_storage_state is cookies._cookie_to_storage_state
+    assert auth._load_storage_state is cookies._load_storage_state
+    assert auth._storage_entry_to_cookie is cookies._storage_entry_to_cookie
+    assert auth._cookie_key_variants is cookies._cookie_key_variants
+    assert auth._find_cookie_for_storage is cookies._find_cookie_for_storage
+    assert auth._replace_cookie_jar is cookies._replace_cookie_jar
+
+
+def test_auth_secondary_binding_reset_syncs_to_cookie_policy(
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Resetting notebooklm.auth._SECONDARY_BINDING_WARNED still controls validation."""
+    import notebooklm.auth as auth
+    from notebooklm._auth import cookie_policy
+
+    monkeypatch.setattr(cookie_policy, "_SECONDARY_BINDING_WARNED", True)
+    monkeypatch.setattr(auth, "_SECONDARY_BINDING_WARNED", False)
+
+    with caplog.at_level(logging.WARNING, logger="notebooklm.auth"):
+        auth._validate_required_cookies({"SID", "__Secure-1PSIDTS"})
+
+    assert auth._SECONDARY_BINDING_WARNED is True
+    assert cookie_policy._SECONDARY_BINDING_WARNED is True
+    assert "Cookie set lacks a secondary binding" in caplog.text
+
+
+def test_auth_validation_preserves_private_warning_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Facade validation must not clobber a private validation's warning state."""
+    import notebooklm.auth as auth
+    from notebooklm._auth import cookie_policy
+
+    monkeypatch.setattr(auth, "_SECONDARY_BINDING_WARNED", False)
+    cookie_policy._validate_required_cookies({"SID", "__Secure-1PSIDTS"})
+
+    auth._validate_required_cookies({"SID", "__Secure-1PSIDTS", "OSID"})
+
+    assert auth._SECONDARY_BINDING_WARNED is True
+    assert cookie_policy._SECONDARY_BINDING_WARNED is True
+
+
+def test_auth_validation_uses_facade_policy_rebindings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Validation keeps auth.py monkeypatch compatibility after delegation."""
+    import notebooklm.auth as auth
+
+    monkeypatch.setattr(auth, "MINIMUM_REQUIRED_COOKIES", {"SID"})
+    monkeypatch.setattr(auth, "_has_valid_secondary_binding", lambda names: True)
+
+    auth._validate_required_cookies({"SID"})
+
+
+def test_auth_validation_uses_facade_extraction_hint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Tier-1 errors still read the compatibility facade's extraction hint."""
+    import notebooklm.auth as auth
+
+    monkeypatch.setattr(auth, "MINIMUM_REQUIRED_COOKIES", {"SID", "SIDTS"})
+    monkeypatch.setattr(auth, "_EXTRACTION_HINT", "custom extraction hint")
+
+    with pytest.raises(ValueError, match="custom extraction hint"):
+        auth._validate_required_cookies({"SID"})
+
+
+@pytest.mark.asyncio
+async def test_client_rpc_call_delegates_keyword_for_keyword() -> None:
+    """NotebookLMClient.rpc_call is a public delegator to ClientCore.rpc_call."""
+    from notebooklm import NotebookLMClient
+    from notebooklm.auth import AuthTokens
+    from notebooklm.rpc import RPCMethod
+
+    client = NotebookLMClient(
+        AuthTokens(
+            cookies={"SID": "test"},
+            csrf_token="csrf",
+            session_id="session",
+        )
+    )
+    client._core.rpc_call = AsyncMock(return_value={"ok": True})
+
+    result = await client.rpc_call(
+        RPCMethod.CREATE_NOTEBOOK,
+        ["My Notebook"],
+        source_path="/notebook/abc",
+        allow_null=True,
+        _is_retry=True,
+        disable_internal_retries=True,
+    )
+
+    assert result == {"ok": True}
+    client._core.rpc_call.assert_awaited_once_with(
+        method=RPCMethod.CREATE_NOTEBOOK,
+        params=["My Notebook"],
+        source_path="/notebook/abc",
+        allow_null=True,
+        _is_retry=True,
+        disable_internal_retries=True,
+    )
+
+
+@pytest.mark.asyncio
+async def test_client_rpc_call_forwards_default_arguments() -> None:
+    """The public delegator must preserve ClientCore.rpc_call defaults."""
+    from notebooklm import NotebookLMClient
+    from notebooklm.auth import AuthTokens
+    from notebooklm.rpc import RPCMethod
+
+    client = NotebookLMClient(
+        AuthTokens(
+            cookies={"SID": "test"},
+            csrf_token="csrf",
+            session_id="session",
+        )
+    )
+    # No async context is needed: this test replaces the core RPC coroutine
+    # before any real transport initialization can be required.
+    client._core.rpc_call = AsyncMock(return_value=[])
+
+    result = await client.rpc_call(RPCMethod.LIST_NOTEBOOKS, [])
+
+    assert result == []
+    client._core.rpc_call.assert_awaited_once_with(
+        method=RPCMethod.LIST_NOTEBOOKS,
+        params=[],
+        source_path="/",
+        allow_null=False,
+        _is_retry=False,
+        disable_internal_retries=False,
+    )
 
 
 # ---------------------------------------------------------------------------
